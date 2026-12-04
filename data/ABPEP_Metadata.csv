@@ -1,0 +1,92 @@
+16SSequence_ID,DESI_ID,ABPEP_ID,Age,Ethnicity,GestationalAge,Vaginal bleeding,Blood on swab (0/+/++/+++),Outcome
+184,184,AB0370,42,Caucasian,36,No bleeding (score 0),0,Non-viable IUP
+217,217,AB0372,25,Caucasian,38,Minimal bleeding (score 1),+,Failing PUL
+250,250,AB0374,33,Caucasian,45,Moderate bleeding (score 2),+,Failing PUL
+193,193,AB0375,27,Caucasian,59,Clots or flooding (score 4),+,Failing PUL
+243,243,AB0380,32,Arab,41,Moderate bleeding (score 2),0,Persisting PUL
+190,190,AB0386,35,Caucasian,45,Minimal bleeding (score 1),0,Failing PUL
+228,228,AB0387,40,Asian,,Moderate bleeding (score 2),++,Ectopic pregnancy
+210,210,AB0388,31,Caucasian,31,Soaked sanitary towel (score 3),0,Viable IUP
+180,180,AB0389,40,Asian,88,Clots or flooding (score 4),++,Failing PUL
+212,212,AB0390,40,Black,43,Minimal bleeding (score 1),++,Failing PUL
+234,234,AB0392,39,Caucasian,101,Soaked sanitary towel (score 3),+,Failing PUL
+258,258,AB0393,30,Black,40,Minimal bleeding (score 1),0,Ectopic pregnancy
+219,219,AB0401,31,Caucasian,58,Minimal bleeding (score 1),+,Viable IUP
+236,236,AB0403,33,Other,46,No bleeding (score 0),0,Non-viable IUP
+271,271,AB0405,40,Caucasian,48,Minimal bleeding (score 1),0,Ectopic pregnancy
+181,181,AB0409,31,Caucasian,26,No bleeding (score 0),0,Viable IUP
+269,269,AB0413,40,Caucasian,31,Minimal bleeding (score 1),0,Non-viable IUP
+238,238,AB0426,27,Caucasian,46,No bleeding (score 0),0,Viable IUP
+222,222,AB0428,33,Caucasian,30,No bleeding (score 0),0,Viable IUP
+224,224,AB0432,35,Caucasian,29,No bleeding (score 0),0,Viable IUP
+178,178,AB0436,29,Caucasian,48,Minimal bleeding (score 1),0,Ectopic pregnancy
+206,206,AB0440,38,Caucasian,65,Soaked sanitary towel (score 3),0,Failing PUL
+241,241,AB0443,36,Caucasian,26,No bleeding (score 0),0,Viable IUP
+191,191,AB0452,35,Caucasian,16,No bleeding (score 0),0,Ectopic pregnancy
+259,259,AB0454,38,Caucasian,35,Moderate bleeding (score 2),++,Failing PUL
+261,261,AB0457,39,Caucasian,28,Moderate bleeding (score 2),0,Failing PUL
+233,233,AB0458,43,Asian,33,No bleeding (score 0),0,Viable IUP
+229,229,AB0459,43,Caucasian,8,Minimal bleeding (score 1),0,Viable IUP
+264,264,AB0488,39,Black,,Clots or flooding (score 4),++,Persisting PUL
+251,251,AB0500,33,Other,26,Soaked sanitary towel (score 3),0,Persisting PUL
+187,187,AB0502,32,Caucasian,73,Soaked sanitary towel (score 3),0,Ectopic pregnancy
+182,182,AB0503,33,Caucasian,13,No bleeding (score 0),0,Non-viable IUP
+235,235,AB0506,39,Caucasian,25,Minimal bleeding (score 1),0,Failing PUL
+225,225,AB0511,39,Caucasian,,Minimal bleeding (score 1),+,Ectopic pregnancy
+198,198,AB0516,38,Caucasian,46,Minimal bleeding (score 1),+,Failing PUL
+240,240,AB0534,33,Caucasian,,Minimal bleeding (score 1),+,Persisting PUL
+207,207,AB0538,35,Caucasian,18,Soaked sanitary towel (score 3),+,Failing PUL
+249,249,AB0550,25,Black,33,No bleeding (score 0),0,Non-viable IUP
+230,230,AB0551,41,Caucasian,48,Moderate bleeding (score 2),++,Persisting PUL
+239,239,AB0555,39,Caucasian,43,Soaked sanitary towel (score 3),+,Ectopic pregnancy
+223,223,AB0556,36,Caucasian,32,Minimal bleeding (score 1),0,Viable IUP
+237,237,AB0557,28,Caucasian,46,Moderate bleeding (score 2),++,Failing PUL
+199,199,AB0560,23,Caucasian,41,Moderate bleeding (score 2),+,Failing PUL
+221,221,AB0562,46,Caucasian,56,Soaked sanitary towel (score 3),++,Non-viable IUP
+202,202,AB0563,28,Caucasian,,Minimal bleeding (score 1),0,Non-viable IUP
+254,254,AB0565,23,Caucasian,,No bleeding (score 0),0,Viable IUP
+262,262,AB0566,29,Caucasian,40,No bleeding (score 0),0,Viable IUP
+263,263,AB0567,44,Caucasian,32,Minimal bleeding (score 1),+,Ectopic pregnancy
+204,204,AB0568,45,Caucasian,40,Minimal bleeding (score 1),++,Persisting PUL
+211,211,AB0569,31,Caucasian,43,Soaked sanitary towel (score 3),+,Non-viable IUP
+248,248,AB0570,35,Caucasian,38,Minimal bleeding (score 1),++,Ectopic pregnancy
+246,246,AB0573,27,Asian,33,Minimal bleeding (score 1),0,Ectopic pregnancy
+257,257,AB0574,27,Caucasian,34,No bleeding (score 0),0,Viable IUP
+265,265,AB0575,39,Caucasian,31,Minimal bleeding (score 1),0,Non-viable IUP
+201,201,AB0576,40,Caucasian,14,Soaked sanitary towel (score 3),0,Persisting PUL
+255,255,AB0577,44,Caucasian,46,No bleeding (score 0),0,Failing PUL
+260,260,AB0578,22,Caucasian,38,No bleeding (score 0),0,Ectopic pregnancy
+196,196,AB0580,37,Asian,50,Clots or flooding (score 4),++,Failing PUL
+174,174,AB0583,33,Caucasian,37,Minimal bleeding (score 1),0,Non-viable IUP
+270,270,AB0585,36,Black,50,No bleeding (score 0),0,Ectopic pregnancy
+176,176,AB0589,35,Other,33,Moderate bleeding (score 2),0,Ectopic pregnancy
+266,266,AB0594,33,Other,31,No bleeding (score 0),0,Viable IUP
+205,205,AB0598,32,Asian,43,Soaked sanitary towel (score 3),+,Failing PUL
+256,256,AB0599,35,Caucasian,17,Minimal bleeding (score 1),0,Ectopic pregnancy
+194,194,AB0616,28,Caucasian,31,No bleeding (score 0),0,Viable IUP
+175,175,AB0618,31,Asian,34,Minimal bleeding (score 1),0,Viable IUP
+242,242,AB0619,28,Black,46,No bleeding (score 0),0,Viable IUP
+216,216,AB0620,41,Arab,34,No bleeding (score 0),0,Viable IUP
+214,214,AB0622,40,Asian,47,Moderate bleeding (score 2),+,Non-viable IUP
+245,245,AB0623,30,Caucasian,12,No bleeding (score 0),0,Ectopic pregnancy
+231,231,AB0627,38,Other,38,Minimal bleeding (score 1),++,Non-viable IUP
+185,185,AB0628,27,Asian,40,Moderate bleeding (score 2),0,Ectopic pregnancy
+188,188,AB0629,28,Black,27,No bleeding (score 0),0,Viable IUP
+209,209,AB0630,29,Arab,40,Minimal bleeding (score 1),0,Failing PUL
+267,267,AB0636,42,Caucasian,31,No bleeding (score 0),0,Non-viable IUP
+253,253,AB0641,34,Caucasian,53,Soaked sanitary towel (score 3),0,Ectopic pregnancy
+195,195,AB0642,37,Caucasian,86,Clots or flooding (score 4),+,Failing PUL
+215,215,AB0643,21,Caucasian,32,No bleeding (score 0),0,Viable IUP
+227,227,AB0646,37,Caucasian,50,Moderate bleeding (score 2),+,Failing PUL
+244,244,AB0647,27,Caucasian,11,No bleeding (score 0),0,Failing PUL
+226,226,AB0649,34,Other,30,No bleeding (score 0),0,Persisting PUL
+220,220,AB0650,29,Caucasian,,No bleeding (score 0),0,Failing PUL
+252,252,AB0651,29,Caucasian,29,No bleeding (score 0),0,Non-viable IUP
+197,197,AB0654,30,Caucasian,35,Minimal bleeding (score 1),++,Failing PUL
+186,186,AB0656,38,Caucasian,67,Clots or flooding (score 4),++,Non-viable IUP
+179,179,AB0658,31,Asian,,No bleeding (score 0),0,Viable IUP
+177,177,AB0663,24,Other,34,Moderate bleeding (score 2),+++,Failing PUL
+200,200,AB0665,26,Caucasian,36,No bleeding (score 0),+,Ectopic pregnancy
+203,203,AB0666,33,Caucasian,39,No bleeding (score 0),0,Viable IUP
+218,218,AB0667,29,Arab,,No bleeding (score 0),0,Failing PUL
+213,213,AB0670,26,Asian,17,Minimal bleeding (score 1),0,Ectopic pregnancy

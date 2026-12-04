@@ -1,0 +1,166 @@
+---
+title: "ABPEP paper: clinical summary (Table 1, Tables S1-S2, Figures S1-S2)"
+output: html_notebook
+---
+
+```{r, setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+dir.create(here::here('results', 'Figures', 'Manuscript'), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load required packages
+```{r}
+suppressPackageStartupMessages(library(here))  
+library(readr)
+library(ggplot2)
+library(dplyr)
+
+library(ggstatsplot)
+library(patchwork)
+library(gtsummary)
+```
+
+# Load the clinical and study metadata
+```{r}
+MetadataFrame <- read_csv(here::here('data', 'ABPEP_Metadata.csv'))
+
+# Relevel factors for plots
+MetadataFrame$Outcome <- factor(MetadataFrame$Outcome, levels=c('Viable IUP', 'Non-viable IUP', 'Failing PUL', 'Persisting PUL', 'Ectopic pregnancy'))
+MetadataFrame$`Vaginal bleeding`  <- factor(MetadataFrame$`Vaginal bleeding`, levels = c('No bleeding (score 0)', 
+                                    'Minimal bleeding (score 1)', 'Moderate bleeding (score 2)', 'Soaked sanitary towel (score 3)', 'Clots or flooding (score 4)'))
+MetadataFrame$`Vaginal bleeding (Y/N)` <- MetadataFrame$`Vaginal bleeding`
+levels(MetadataFrame$`Vaginal bleeding (Y/N)`) <- c('N', 'Y', 'Y', 'Y', 'Y')
+
+MetadataFrame$`Blood on swab (0/+/++/+++)`  <- factor(MetadataFrame$`Blood on swab (0/+/++/+++)`, levels = c('0', '+', '++', '+++'))
+MetadataFrame$`Blood on swab (Y/N)` <- MetadataFrame$`Blood on swab (0/+/++/+++)`
+levels(MetadataFrame$`Blood on swab (Y/N)`) <- c('N', 'Y', 'Y', 'Y')
+
+MetadataFrame$OutcomeViablevsNonViable <- as.character(MetadataFrame$Outcome)
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable == 'Viable IUP'] <- 'Viable'
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable != 'Viable'] <- 'Adverse'
+MetadataFrame$OutcomeViablevsNonViable <- factor(MetadataFrame$OutcomeViablevsNonViable, levels=c('Viable', 'Adverse'))
+```
+
+# Load the 16S Sequencing Community State Type Assignments
+```{r}
+# read the CST assignments from the VALENCIA algorithm
+CSTDataFrame <- read_csv(here::here('data', 'ABPEP_VALENCIACST_Assignments.csv'))
+# merge with the clinical data
+MetadataFrame <- merge(MetadataFrame, CSTDataFrame,by='16SSequence_ID')
+
+LactoDom <- MetadataFrame$CST != 'IV'
+LactoDom[LactoDom == TRUE] <- 'L. Dominant'
+LactoDom[LactoDom == FALSE] <- 'L. Depleted'
+LactoDom <- as.factor(LactoDom)
+
+MetadataFrame$LactobacillusDominant <- LactoDom
+```
+
+# Table S1: demographics across the five outcome groups
+```{r}
+MetadataFrame_Summary <- MetadataFrame %>% select(Age, Outcome, Ethnicity, GestationalAge, `Vaginal bleeding`, `Blood on swab (Y/N)`)
+
+colnames(MetadataFrame_Summary) <- c('Maternal Age (years)', 'Outcome', 'Ethnicity', 'Gestational age at presentation (days)', 'PBLAC Vaginal bleeding',  'Presence of blood on swab')
+MetadataFrame_Summary$`Presence of blood on swab` <- factor(MetadataFrame_Summary$`Presence of blood on swab`, levels = c('N', 'Y'), labels = c('No', 'Yes'))  # display labels only
+
+summaryTable <- tbl_summary(MetadataFrame_Summary, by=Outcome, type = list(`Presence of blood on swab` ~ 'categorical')) %>% modify_header(label = '**Outcome**') %>% add_p(test = list(`PBLAC Vaginal bleeding` ~ 'fisher.test'), test.args = list(`PBLAC Vaginal bleeding` ~ list(workspace = 2e8)), pvalue_fun = function(x) style_pvalue(x, digits = 3))
+
+gt::gtsave(as_gt(summaryTable), here::here('results', 'SummaryTable_Outcome.png'))
+gt::gtsave(as_gt(summaryTable), here::here('results', 'SummaryTable_Outcome.docx'))
+summaryTable
+```
+
+# Table 1: viable vs adverse
+```{r}
+MetadataFrame_Summary <- MetadataFrame %>% select(Age, OutcomeViablevsNonViable, Ethnicity, GestationalAge, `Vaginal bleeding`, `Blood on swab (Y/N)`)
+
+colnames(MetadataFrame_Summary) <- c('Maternal Age (years)', 'OutcomeViablevsNonViable', 'Ethnicity', 'Gestational age at presentation (days)', 'PBLAC Vaginal bleeding',  'Presence of blood on swab')
+MetadataFrame_Summary$`Presence of blood on swab` <- factor(MetadataFrame_Summary$`Presence of blood on swab`, levels = c('N', 'Y'), labels = c('No', 'Yes'))  # display labels only
+
+# summarize the data
+summaryTable <- tbl_summary(MetadataFrame_Summary, by=OutcomeViablevsNonViable, type = list(`Presence of blood on swab` ~ 'categorical')) %>% modify_header(label = '**Outcome**') %>% add_p(test = list(`Presence of blood on swab` ~ 'fisher.test'), pvalue_fun = function(x) style_pvalue(x, digits = 3))
+
+gt::gtsave(as_gt(summaryTable), here::here('results', 'SummaryTable_OutcomeSimplified.png'))
+gt::gtsave(as_gt(summaryTable), here::here('results', 'SummaryTable_OutcomeSimplified.docx'))
+summaryTable
+```
+
+# Table S2: viable IUP vs ectopic pregnancy
+```{r}
+MetadataFrame_EctopicIUP <- subset(MetadataFrame, Outcome %in% c('Viable IUP', 'Ectopic pregnancy'))
+MetadataFrame_EctopicIUP$Outcome <- factor(MetadataFrame_EctopicIUP$Outcome, levels=c('Viable IUP', 'Ectopic pregnancy'))
+
+MetadataFrame_Summary <- MetadataFrame_EctopicIUP %>% select(Age, Outcome, Ethnicity, GestationalAge, `Vaginal bleeding`, `Blood on swab (Y/N)`)
+
+colnames(MetadataFrame_Summary) <- c('Maternal Age (years)', 'Outcome', 'Ethnicity', 'Gestational age at presentation (days)', 'PBLAC Vaginal bleeding',  'Presence of blood on swab')
+MetadataFrame_Summary$`Presence of blood on swab` <- factor(MetadataFrame_Summary$`Presence of blood on swab`, levels = c('N', 'Y'), labels = c('No', 'Yes'))  # display labels only
+
+# summarize the data
+summaryTable <- tbl_summary(MetadataFrame_Summary, by=Outcome, type = list(`Presence of blood on swab` ~ 'categorical')) %>% modify_header(label = '**Outcome**') %>% add_p(pvalue_fun = function(x) style_pvalue(x, digits = 3))
+
+gt::gtsave(as_gt(summaryTable), here::here('results', 'SummaryTable_OutcomeViablevsEctopic.png'))
+gt::gtsave(as_gt(summaryTable), here::here('results', 'SummaryTable_OutcomeViablevsEctopic.docx'))
+summaryTable
+```
+
+# Figure S1: agreement between PBLAC bleeding score and blood on swab (PBOS)
+```{r}
+# Panel subtitles report Fisher's exact test (several cells have expected counts < 5)
+fisherSubtitle <- function(a, b) {
+  contingency <- table(a, b)
+  p <- fisher.test(contingency, workspace = 2e8)$p.value
+  pLabel <- if (p < 0.001) {
+    e <- floor(log10(p)); bquote(.(sprintf('%.2f', p / 10^e)) %*% 10^.(e))
+  } else bquote(.(sprintf('%.3f', p)))
+  bquote(list("Fisher's exact test:" ~ italic(p) == .(pLabel), italic(n) == .(sum(contingency))))
+}
+
+CustomColours <- c('Y'='red3', 'N'='skyblue3')
+
+ComparisonBleeding <- ggbarstats(data = MetadataFrame, 
+           x = `Blood on swab (Y/N)`,
+           y = `Vaginal bleeding`, palette='Set1', results.subtitle=FALSE, proportion.test=FALSE, label='counts', xlab = 'PBLAC vaginal bleeding', ylab='Proportion (%)') + labs(caption = NULL, subtitle = fisherSubtitle(MetadataFrame$`Vaginal bleeding`, MetadataFrame$`Blood on swab (Y/N)`))  + scale_fill_manual(values=CustomColours, labels=c('N'='No', 'Y'='Yes')) + guides(fill=guide_legend(title='Presence of blood on swab')) + theme(legend.title = element_text(size=16), plot.subtitle = element_text(size = 16), axis.text.x = element_text(angle=70, hjust=1, size = 14), axis.text.y= element_text(size=14), axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text=element_text(size=14))
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S01_PBLACvsPBOS.png'), ComparisonBleeding, dpi=200, width=11, height=10)
+ComparisonBleeding
+
+# Spearman correlation between PBOS and PBLAC score
+bloodAgreementFrame <- MetadataFrame[, c("Blood on swab (Y/N)", "Vaginal bleeding")]
+
+cor(as.numeric(bloodAgreementFrame$`Blood on swab (Y/N)`), as.numeric(bloodAgreementFrame$`Vaginal bleeding`), method='spearman')
+```
+
+# Figure S2: vaginal bleeding by outcome group (A: PBLAC score, B: PBOS)
+```{r}
+CustomColours <- c('No bleeding (score 0)'='skyblue3', 'Minimal bleeding (score 1)'='wheat2', 'Moderate bleeding (score 2)'='orange3', 'Soaked sanitary towel (score 3)'='hotpink3',  'Clots or flooding (score 4)'='red3')
+Bleeding_Outcome <- ggbarstats(data = MetadataFrame, 
+           x = `Vaginal bleeding`,
+           y = Outcome, palette='Set1', results.subtitle=FALSE, proportion.test=FALSE, label='counts', xlab = 'Outcome', ylab='Proportion (%)') + labs(caption = NULL, subtitle = fisherSubtitle(MetadataFrame$Outcome, MetadataFrame$`Vaginal bleeding`)) + guides(fill=guide_legend("PBLAC vaginal bleeding")) + scale_fill_manual(values=CustomColours) + theme(legend.title = element_text(size=16),  plot.subtitle = element_text(size = 16), axis.text.x = element_text(angle=70, hjust=1, size = 14), axis.text.y= element_text(size=14), axis.title.x=element_text(size=16), axis.title.y=element_text(size=16),  legend.text=element_text(size=14))
+
+CustomColours <- c('Y'='red3', 'N'='skyblue3')
+BleedingSwab_Outcome <- ggbarstats(data = MetadataFrame, 
+           x = `Blood on swab (Y/N)`,
+           y = Outcome, palette='Set1', results.subtitle=FALSE, proportion.test=FALSE, label='counts', xlab = 'Outcome', ylab='Proportion (%)') + labs(caption = NULL, subtitle = fisherSubtitle(MetadataFrame$Outcome, MetadataFrame$`Blood on swab (Y/N)`))  + scale_fill_manual(values=CustomColours, labels=c('N'='No', 'Y'='Yes')) + guides(fill=guide_legend(title='Presence of blood on swab')) + theme(legend.title = element_text(size=16), plot.subtitle = element_text(size = 16), axis.text.y= element_text(size=14), axis.text.x = element_text(angle=70, hjust=1, size = 14), axis.title.x=element_text(size=16), axis.title.y=element_text(size=16),  legend.text=element_text(size=14))
+
+bleedingOutcomePanel <- (Bleeding_Outcome / BleedingSwab_Outcome)
+bleedingOutcomePanel <- bleedingOutcomePanel + plot_annotation(tag_levels = 'A') & theme(plot.tag = element_text(size = 26))
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S02_BleedingByOutcome.png'), bleedingOutcomePanel, dpi=300, width=16, height=14)
+bleedingOutcomePanel
+```
+
+# In-text statistics (reporting only)
+Statistical tests also mentioned in Results section
+```{r}
+# PBLAC score vs PBOS agreement (Results text and Figure S1 subtitle; Fisher's exact test because several expected counts are < 5)
+fisher.test(table(MetadataFrame$`Vaginal bleeding`, MetadataFrame$`Blood on swab (Y/N)`))
+cor.test(as.numeric(MetadataFrame$`Blood on swab (Y/N)`), as.numeric(MetadataFrame$`Vaginal bleeding`), method = 'spearman', exact = FALSE)
+
+# Bleeding vs viable / adverse outcome (Results text, Table 1: Fisher's exact test)
+fisher.test(table(MetadataFrame$OutcomeViablevsNonViable, MetadataFrame$`Vaginal bleeding`))
+chisq.test(table(MetadataFrame$OutcomeViablevsNonViable, MetadataFrame$`Vaginal bleeding (Y/N)`), correct = FALSE)
+fisher.test(table(MetadataFrame$OutcomeViablevsNonViable, MetadataFrame$`Blood on swab (Y/N)`))
+
+# Bleeding vs the five outcome groups (Figure S2 subtitles)
+fisher.test(table(MetadataFrame$Outcome, MetadataFrame$`Vaginal bleeding`), workspace = 2e8)
+fisher.test(table(MetadataFrame$Outcome, MetadataFrame$`Blood on swab (Y/N)`))
+```

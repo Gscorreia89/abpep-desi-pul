@@ -1,0 +1,558 @@
+---
+title: "ABPEP - DESI-MS metabolome: PCA score plots, Random Forest classifiers and permutation tests (Figure 4, Figures S10, S11)"
+output: html_notebook
+params:
+  run_permutations: false
+---
+
+The 1000-permutation tests are skipped by default and the previously computed CSVs in `results` are read.
+`params = list(run_permutations = TRUE)` runs the three classifier nulls (about 3 h on 12 cores).
+
+```{r, setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+dir.create(here::here('results', 'Figures', 'Manuscript'), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load required packages
+```{r}
+suppressPackageStartupMessages(library(here))  # silences the "here() starts at <local path>" message
+library(readr)
+library(ggplot2)
+library(dplyr)
+library(propr)
+library(scales)
+library(patchwork)
+
+library(caret)
+library(pROC)
+library(plotROC)
+
+library(BiocParallel)
+```
+
+# Dataset import
+### Load the clinical and study metadata
+```{r}
+MetadataFrame <- read_csv(here::here('data', 'ABPEP_Metadata.csv'))
+
+# Relevel factors for plots
+MetadataFrame$Outcome <- factor(MetadataFrame$Outcome, levels=c('Viable IUP', 'Non-viable IUP', 'Failing PUL', 'Persisting PUL', 'Ectopic pregnancy'))
+MetadataFrame$`Vaginal bleeding`  <- factor(MetadataFrame$`Vaginal bleeding`, levels = c('No bleeding (score 0)',
+                                    'Minimal bleeding (score 1)', 'Moderate bleeding (score 2)', 'Soaked sanitary towel (score 3)', 'Clots or flooding (score 4)'))
+MetadataFrame$`Vaginal bleeding (Y/N)` <- MetadataFrame$`Vaginal bleeding`
+levels(MetadataFrame$`Vaginal bleeding (Y/N)`) <- c('N', 'Y', 'Y', 'Y', 'Y')
+
+MetadataFrame$`Blood on swab (0/+/++/+++)`  <- factor(MetadataFrame$`Blood on swab (0/+/++/+++)`, levels = c('0', '+', '++', '+++'))
+MetadataFrame$`Blood on swab (Y/N)` <- MetadataFrame$`Blood on swab (0/+/++/+++)`
+levels(MetadataFrame$`Blood on swab (Y/N)`) <- c('N', 'Y', 'Y', 'Y')
+
+MetadataFrame$OutcomeViablevsNonViable <- as.character(MetadataFrame$Outcome)
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable == 'Viable IUP'] <- 'Viable'
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable != 'Viable'] <- 'Adverse'
+MetadataFrame$OutcomeViablevsNonViable <- factor(MetadataFrame$OutcomeViablevsNonViable, levels=c('Viable', 'Adverse'))
+```
+
+### Load the 16S Sequencing Community State Type Assignments
+```{r}
+# read the CST assignments from the VALENCIA algorithm
+CSTDataFrame <- read_csv(here::here('data', 'ABPEP_VALENCIACST_Assignments.csv'))
+# merge with the clinical data
+MetadataFrame <- merge(MetadataFrame, CSTDataFrame,by='16SSequence_ID')
+
+LactoDom <- MetadataFrame$CST != 'IV'
+LactoDom[LactoDom == TRUE] <- 'L. Dominant'
+LactoDom[LactoDom == FALSE] <- 'L. Depleted'
+LactoDom <- factor(LactoDom, levels=c('L. Dominant', 'L. Depleted'))
+
+MetadataFrame$LactobacillusDominant <- LactoDom
+```
+
+### Load the 16S data counts and perform CLR transform
+```{r}
+sixteenSData  <- read_tsv(here::here('data', 'ABPEP_Species.tsv'), skip = 1)
+
+sixteenSDataMatrix <- sixteenSData[, 2:dim(sixteenSData)[2]]
+
+sampleIDs <- colnames(sixteenSDataMatrix)
+sampleIDs <- as.numeric((sapply(sampleIDs, FUN=function(x){strsplit(x, '-')[[1]][2]})))
+
+speciesIDs <- sixteenSData[, 1]
+sixteenSDataMatrix <- t(sixteenSDataMatrix)
+colnames(sixteenSDataMatrix) <- speciesIDs$`#OTU ID`
+sixteenSData <- bind_cols(`16SSequence_ID`=sampleIDs, sixteenSDataMatrix)
+
+# Estimate prevalence of taxa in dataset
+# Taxa observed in fewer than 15% of samples are removed before modelling.
+nObservations <- colSums(sixteenSData[, 2:dim(sixteenSData)[2]] > 0)
+taxaPrevalence <- nObservations/dim(sixteenSData)[1]
+
+prevalenceThreshold <- 0.15
+taxaExcluded <- names(taxaPrevalence[taxaPrevalence < prevalenceThreshold])
+
+sixteenSData <- sixteenSData[, !(colnames(sixteenSData) %in% taxaExcluded)]
+
+# CLR transform is performed using the propr package (on the full table; low-prevalence columns dropped afterwards)
+rho <- propr(sixteenSDataMatrix, metric = "rho", ivar="clr")
+sixteenSData_CLR <- bind_cols(`16SSequence_ID`=sampleIDs, rho@logratio)
+colnames(sixteenSData_CLR) <- c('16SSequence_ID', speciesIDs$`#OTU ID`)
+rownames(sixteenSData_CLR) <- NULL
+
+sixteenSData_CLR <- sixteenSData_CLR[, !(colnames(sixteenSData_CLR) %in% taxaExcluded)]
+
+taxaNameParser <- function(columnName) {
+  parsedName <- unlist(stringi::stri_split(columnName, fixed=';'))
+  species <- stringi::stri_sub(parsedName[7], 4)
+
+  if (as.logical(grepl('uncultured', species )) | species == '' | as.logical(grepl('marine', species )) | as.logical(grepl('unidentified', species))) {
+
+    species <- paste0('Genera ', stringi::stri_sub(parsedName[6], 4))
+  }
+  return(species)
+}
+
+colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]  <- as.character(sapply(colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)] , taxaNameParser))
+
+# Names of the CLR-transformed taxa columns
+taxa_cols <- colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]
+stopifnot(length(taxa_cols) == 34L)
+
+rm(sixteenSDataMatrix, sampleIDs, speciesIDs, nObservations, taxaNameParser)
+```
+
+### Load the immune marker data
+```{r}
+CytokinesDataFrame <- read_csv(here::here('data', 'ABPEP_Cytokine.csv'))
+CytokinesDataFrame <- subset(CytokinesDataFrame, select=-c(`CXCL8/IL-8 1:1`, `IL-6`, `IL1-beta`, `IL1-alpha`))
+
+ABPEP_Dataset <- merge(MetadataFrame, CytokinesDataFrame, by=c('DESI_ID', 'ABPEP_ID'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, sixteenSData_CLR, by='16SSequence_ID')
+
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-beta 1:50"] <- "IL1-beta"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL-6 1:50"] <- "IL-6"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "CXCL8/IL-8 1:50"] <- "CXCL8/IL-8"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-alpha 1:50"] <- "IL1-alpha"
+
+# Names of the 15 immune marker columns, in dataset column order
+immune_cols <- setdiff(colnames(CytokinesDataFrame), c('DESI_ID', 'ABPEP_ID'))
+immune_cols <- sub(' 1:50$', '', immune_cols)
+immune_cols <- colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) %in% immune_cols]
+stopifnot(length(immune_cols) == 15L)
+```
+
+### Load the DESI-MS negative ion mode dataset
+```{r}
+desiNegativeDataFrame <- read_csv(here::here('data', 'ABPEP_DESI-NEG.csv'))
+
+# Names of the m/z feature columns
+metabolite_cols <- setdiff(colnames(desiNegativeDataFrame), c('SpectrumID', 'DESI_ID', 'ABPEP_ID'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, desiNegativeDataFrame, by.x='ABPEP_ID', by.y='ABPEP_ID')
+
+stopifnot(all(metabolite_cols %in% colnames(ABPEP_Dataset)))
+
+rm(CytokinesDataFrame, CSTDataFrame, sixteenSData, sixteenSData_CLR, rho, desiNegativeDataFrame, MetadataFrame)
+```
+
+# Figure 4A and 4B: PCA of the DESI-MS metabolome, scores coloured by CST and by PBOS
+```{r}
+library(pcaMethods)
+
+metaboliteMatrix <- ABPEP_Dataset[, metabolite_cols]
+
+metaboliteMatrix <- log(metaboliteMatrix + 1)
+
+pcaModel <- pcaMethods::pca(metaboliteMatrix, nPcs = 5, scale = 'uv')
+PCADataFrame <- cbind(ABPEP_Dataset, pcaModel@scores)
+
+# Relabel PBOS levels for the figure legend
+levels(PCADataFrame$`Blood on swab (Y/N)`) <- c('No', 'Yes')
+
+PCALoadings <- data.frame(pcaModel@loadings)
+
+# Total variance explained by the 5-component model (reported in the text)
+cat('Cumulative R2 of the 5 PCs:', round(pcaModel@R2cum[5]*100, 2), '%\n')
+```
+
+```{r}
+defaultColors <- hue_pal()(2)
+
+CSTColors <- c('I'='forestgreen', 'II'='steelblue3', 'III'='darkorange3', 'IV'='firebrick3', 'V'='turquoise4')
+
+scorePlot_CST <- ggplot(PCADataFrame) + geom_point(data=PCADataFrame, aes(x=PC1, y=PC2, col=`CST`), size=3) + theme_light() + xlab(paste0('PC1: ', format(pcaModel@R2[1]*100, digits=4), ' %')) +  ylab(paste0('PC2: ', format(pcaModel@R2[2]*100, digits=4), ' %')) + scale_colour_manual(values = CSTColors)  + guides(color=guide_legend(title="CST"))
+
+scorePlot_SwabBlood <- ggplot(PCADataFrame) + geom_point(data=PCADataFrame, aes(x=PC1, y=PC2, col=`Blood on swab (Y/N)`), size=3) + theme_light() + xlab(paste0('PC1: ', format(pcaModel@R2[1]*100, digits=4), ' %')) +  ylab(paste0('PC2: ', format(pcaModel@R2[2]*100, digits=4), ' %'))  +  scale_color_manual(values = c('Yes'=defaultColors[1], 'No'=defaultColors[2])) + guides(color=guide_legend(title="Presence of\nblood on swab"))
+```
+
+# Helper function to process ROC Curves
+```{r, echo=F}
+# Helper function to calculate parameters for roc curves and generate quick plots for inspection
+get_roc <- function(model, levels, target) {
+
+    cv_original_class <- model$pred$obs
+    cv_predictor_avg <- model$pred[, target]
+    roc_test_set <- roc(cv_original_class, cv_predictor_avg, ci=TRUE)
+    roc_data <- data.frame(Class=cv_original_class,target=cv_predictor_avg)
+    roc_plot <- ggplot(roc_data,
+    aes(m = target, d = factor(Class, levels = c(levels)), color='firebrick')) + guides(color = FALSE) +
+    geom_roc(hjust = 0, vjust = 0, n.cuts=0) + coord_equal() +
+      style_roc(theme=theme_minimal, xlab='1 - Specificity', ylab='Sensitivity', major.breaks = c(0, 0.5, 1)) +
+     geom_abline(col='grey85')
+
+    return(list(data=roc_data, roc=roc_test_set, plot=roc_plot))
+}
+```
+
+# Figure 4D / Figure S11B: Random Forest detection of blood on swab (PBOS) from the metabolome
+```{r}
+dataset_train <- ABPEP_Dataset
+# Blood on swab used for DESI-MS
+dataset_train <- cbind(BloodSwab=as.character(dataset_train$`Blood on swab (Y/N)`), dataset_train)
+
+# Extract metabolic features only and column stack with the y vector
+dataset_train <- dataset_train[, c("BloodSwab", metabolite_cols)]
+
+# 7-Fold cross-validation repeated 15 times
+fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                            number = 7, summaryFunction=multiClassSummary,
+                            preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+
+# ntree set to a "Large" number = 1000
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+# NOTE: dim(dataset_train)[2]/3 is passed un-floored (446/3 = 148.67); caret/randomForest floors it to 148.
+set.seed(41001)
+bloodSwab_desinegModel <- caret::train(BloodSwab ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+bloodSwab_desinegModel$results
+```
+
+```{r}
+roc_plot_BloodOnSwab <- get_roc(bloodSwab_desinegModel, c('N', 'Y'), 'Y')
+roc_plot_BloodOnSwab$roc
+
+# ROC curve styled for Figure S11
+roc_curve_BloodSwab <- ggplot(roc_plot_BloodOnSwab$data, aes(m = target, d = factor(Class, levels =  c('N', 'Y')), color='firebrick'))  +
+    geom_roc(hjust = 0, vjust = 0, n.cuts = 0) + style_roc(theme=theme_light, guide = F, xlab='1 - Specificity', ylab='Sensitivity') + guides(color = FALSE) + geom_abline(linetype=2, linewidth=0.3) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14),
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure 4C: Random Forest detection of Lactobacillus-dominant vs Lactobacillus-depleted from the metabolome
+```{r}
+dataset_train <- ABPEP_Dataset
+
+# Extract metabolic features only and column stack with the y vector
+dataset_train <- dataset_train[, c("LactobacillusDominant", metabolite_cols)]
+
+dataset_train$LactobacillusDominant <- factor(gsub(' ', '', dataset_train$LactobacillusDominant), levels=c('L.Dominant', 'L.Depleted'))
+# 3-Fold cross-validation repeated 15 times - 3-fold used instead of 7-fold default due to small number of CST IV in dataset (17 out of 91)
+fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                            number = 3, summaryFunction=multiClassSummary,
+                            preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# ntree set to a "Large" number = 1000
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+# NOTE: dim(dataset_train)[2]/3 is passed un-floored; caret/randomForest floors it.
+set.seed(41002)
+LDepleted_desinegModel <- caret::train(LactobacillusDominant ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+LDepleted_desinegModel$results
+```
+
+```{r}
+roc_plot_LactoDeplete <- get_roc(LDepleted_desinegModel, c('L.Dominant', 'L.Depleted') , 'L.Dominant')
+roc_plot_LactoDeplete$roc
+```
+
+# Figure 4: panel assembly
+```{r}
+Fig4_PCAPanel <- (scorePlot_CST + scorePlot_SwabBlood)
+
+rocPlot_Ldep <- roc_plot_LactoDeplete$plot
+Fig4Left <- scorePlot_CST / rocPlot_Ldep
+Fig4Right <- scorePlot_SwabBlood / roc_plot_BloodOnSwab$plot
+
+Fig4 <- (Fig4Left | plot_spacer()  | Fig4Right) + plot_layout(widths = c(4, -0.5, 4))
+Fig4 <- Fig4 + plot_annotation(tag_levels = list(c('A', 'C', 'B', 'D')))
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_4_MetabolomePCA_RF.png'), Fig4, dpi=300, width=11.5, height=8)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_4_MetabolomePCA_RF.svg'), Fig4, dpi=300, width=11.5, height=8)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_4_MetabolomePCA_RF.eps'), Fig4, dpi=300, width=11.5, height=8)
+
+Fig4
+```
+
+# Figure S11A: Random Forest detection of PBLAC-reported bleeding from the metabolome
+```{r}
+dataset_train <- ABPEP_Dataset
+dataset_train <- cbind(Bleeding=as.character(dataset_train$`Vaginal bleeding (Y/N)`), dataset_train)
+
+# Extract metabolic features only and column stack with the y vector
+dataset_train <- dataset_train[, c("Bleeding", metabolite_cols)]
+set.seed(36748)
+# 7-Fold cross-validation repeated 15 times
+fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                            number = 7, summaryFunction=multiClassSummary,
+                            preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# ntree set to a "Large" number = 1000
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+# NOTE: dim(dataset_train)[2]/3 is passed un-floored; caret/randomForest floors it.
+PBLACbleeding_desinegModel <- caret::train(Bleeding ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+PBLACbleeding_desinegModel$results
+
+cv_original_class <- PBLACbleeding_desinegModel$pred$obs
+cv_predictor_avg <- PBLACbleeding_desinegModel$pred[, 'Y']
+roc_test_set <- roc(cv_original_class, cv_predictor_avg, ci=TRUE)
+roc_test_set
+
+roc_data <- data.frame(Class=cv_original_class,target=cv_predictor_avg)
+
+roc_curve_PBLAC <- ggplot(roc_data, aes(m = target, d = factor(Class, levels =c('N', 'Y')), color='firebrick'))  +
+    geom_roc(hjust = 0, vjust = 0, n.cuts = 0) + style_roc(theme=theme_light, guide = F, xlab='1 - Specificity', ylab='Sensitivity') + guides(color = FALSE) + geom_abline(linetype=2, linewidth=0.3) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14),
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure S11: panel assembly (PBLAC and PBOS ROC curves)
+```{r}
+metabolitePanel_Sfig  <-    roc_curve_PBLAC + roc_curve_BloodSwab
+
+metabolitePanel_Sfig <- metabolitePanel_Sfig  + plot_layout(ncol = 2) + plot_annotation(tag_levels = 'A')   & theme(plot.tag = element_text(size = 20))
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S11_RF_Bleeding.png'), metabolitePanel_Sfig, dpi=300, height=7, width=12)
+
+metabolitePanel_Sfig
+```
+
+# Figure S10A: Random Forest discrimination of CST I vs III
+```{r}
+dataset_train <- subset(ABPEP_Dataset, CST %in% c('I', 'III'))
+
+# Extract metabolic features only and column stack with the y vector
+dataset_train <- dataset_train[, c("CST", metabolite_cols)]
+
+dataset_train$CST <- factor(dataset_train$CST, levels=c('I', 'III'))
+# 3-Fold cross-validation repeated 15 times - 3-fold used instead of 7-fold default due to small number of CST IV in dataset (17 out of 91)
+fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                            number = 3, summaryFunction=multiClassSummary,
+                            preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# ntree set to a "Large" number = 1000
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+# NOTE: dim(dataset_train)[2]/3 is passed un-floored; caret/randomForest floors it.
+set.seed(41003)
+CSTIvsIII_desinegModel <- caret::train(CST ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+CSTIvsIII_desinegModel$results
+
+cv_original_class <- CSTIvsIII_desinegModel$pred$obs
+cv_predictor_avg <- CSTIvsIII_desinegModel$pred[, 'III']
+
+roc_test_set <- roc(cv_original_class, cv_predictor_avg, ci=TRUE)
+roc_test_set
+
+roc_data <- data.frame(Class=cv_original_class,target=cv_predictor_avg)
+roc_curve_IvsIII <- ggplot(roc_data, aes(m = target, d = factor(Class, levels = c('I', 'III')), color='firebrick'))  +
+    geom_roc(hjust = 0, vjust = 0, n.cuts = 0)+ style_roc(theme=theme_light, guide = F, xlab='1 - Specificity', ylab='Sensitivity') + guides(color = FALSE) + geom_abline(linetype=2, linewidth=0.3) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14),
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure S10C: Random Forest discrimination of CST I vs IV
+```{r}
+dataset_train <- subset(ABPEP_Dataset, CST %in% c('I', 'IV'))
+
+# Extract metabolic features only and column stack with the y vector
+dataset_train <- dataset_train[, c("CST", metabolite_cols)]
+
+dataset_train$CST <- factor(dataset_train$CST, levels=c('I', 'IV'))
+
+set.seed(924151)
+# 3-Fold cross-validation repeated 15 times - 3-fold used instead of 7-fold default due to small number of CST IV in dataset (17 out of 91)
+fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                            number = 3, summaryFunction=multiClassSummary,
+                            preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# ntree set to a "Large" number = 1000
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+# NOTE: dim(dataset_train)[2]/3 is passed un-floored; caret/randomForest floors it.
+CSTIvsIV_desinegModel <- caret::train(CST ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+CSTIvsIV_desinegModel$results
+
+cv_original_class <- CSTIvsIV_desinegModel$pred$obs
+cv_predictor_avg <- CSTIvsIV_desinegModel$pred[, 'IV']
+
+roc_test_set <- roc(cv_original_class, cv_predictor_avg, ci=TRUE)
+roc_test_set
+
+roc_data <- data.frame(Class=cv_original_class,target=cv_predictor_avg)
+roc_curve_IvsIV <- ggplot(roc_data, aes(m = target, d = factor(Class, levels = c('I', 'IV')), color='firebrick'))  +
+    geom_roc(hjust = 0, vjust = 0, n.cuts = 0)+ style_roc(theme=theme_light, guide = F, xlab='1 - Specificity', ylab='Sensitivity') + guides(color = FALSE) + geom_abline(linetype=2, linewidth=0.3) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14),
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure S10B: Random Forest discrimination of CST III vs IV
+```{r}
+dataset_train <- subset(ABPEP_Dataset, CST %in% c('III', 'IV'))
+
+# Extract metabolic features only and column stack with the y vector
+dataset_train <- dataset_train[, c("CST", metabolite_cols)]
+
+dataset_train$CST <- factor(dataset_train$CST, levels=c('III', 'IV'))
+
+set.seed(1214)
+# 3-Fold cross-validation repeated 15 times - 3-fold used instead of 7-fold default due to small number of CST IV in dataset (17 out of 91)
+fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                            number = 3, summaryFunction=multiClassSummary,
+                            preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# ntree set to a "Large" number = 1000
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+# NOTE: dim(dataset_train)[2]/3 is passed un-floored; caret/randomForest floors it.
+CSTIIIvsIV_desinegModel <- caret::train(CST ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+CSTIIIvsIV_desinegModel$results
+
+cv_original_class <- CSTIIIvsIV_desinegModel$pred$obs
+cv_predictor_avg <- CSTIIIvsIV_desinegModel$pred[, 'IV']
+
+roc_test_set <- roc(cv_original_class, cv_predictor_avg, ci=TRUE)
+roc_test_set
+
+roc_data <- data.frame(Class=cv_original_class,target=cv_predictor_avg)
+roc_curve_IIIvsIV <- ggplot(roc_data, aes(m = target, d = factor(Class, levels = c('III', 'IV')), color='firebrick'))  +
+    geom_roc(hjust = 0, vjust = 0, n.cuts = 0)+ style_roc(theme=theme_light, guide = F, xlab='1 - Specificity', ylab='Sensitivity') + guides(color = FALSE) + geom_abline(linetype=2, linewidth=0.3) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14),
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure S10: panel assembly (CST I vs III, III vs IV, I vs IV)
+```{r}
+metabolitePanel_RFCSTs  <-  roc_curve_IvsIII | roc_curve_IIIvsIV | roc_curve_IvsIV
+metabolitePanel_RFCSTs <- metabolitePanel_RFCSTs   + plot_annotation(tag_levels = 'A')   & theme(plot.tag = element_text(size = 20))
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S10_RF_CSTs.png'), metabolitePanel_RFCSTs, dpi=300, height=7, width=18)
+
+metabolitePanel_RFCSTs
+```
+
+# Permutation randomisation tests for the RF classifiers (1000 label permutations each)
+
+Each chunk below is evaluated only when `params$run_permutations` is `TRUE`; otherwise the CSVs written by a previous
+run are read from `results` in the "Load permutation results" chunk.
+
+## Blood on swab (PBOS) model
+```{r, eval = params$run_permutations}
+trainRF_BloodSwab_PermutationRandomization <- function(x, dataset, metabolite_cols) {
+ dataset_train <- dataset
+ dataset_train <- cbind(BloodSwab=as.character(dataset_train$`Blood on swab (Y/N)`), dataset_train)
+
+ dataset_train <- dataset_train[, c("BloodSwab", metabolite_cols)]
+ dataset_train$BloodSwab <- factor(dataset_train$BloodSwab)
+
+ # Permute the labels
+ dataset_train$BloodSwab <- sample(dataset_train$BloodSwab)
+ # 7-Fold cross-validation repeated 15 times (same scheme as the observed model).
+ fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                          number = 7, summaryFunction=multiClassSummary,
+                          preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+rf_fit <- caret::train(BloodSwab ~ .,
+               data = dataset_train, method='rf', trControl=fit_control, ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+return(rf_fit$results)
+}
+
+RF_BloodSwab_permutationRandomisation <- bplapply(1:1000, FUN = trainRF_BloodSwab_PermutationRandomization, dataset=ABPEP_Dataset, metabolite_cols=metabolite_cols,
+                                                 BPPARAM = MulticoreParam(RNGseed = 51001))
+RF_BloodSwab_permutationRandomisation <- as.data.frame(do.call(rbind, RF_BloodSwab_permutationRandomisation))
+
+write.csv(RF_BloodSwab_permutationRandomisation, here::here('results', 'RF_BloodSwab_DESI_Permutations.csv'))
+```
+
+## Lactobacillus-dominant vs Lactobacillus-depleted model
+```{r, eval = params$run_permutations}
+trainRF_LDepleted_PermutationRandomization <- function(x, dataset, metabolite_cols) {
+
+dataset_train <- dataset[, c("LactobacillusDominant", metabolite_cols)]
+
+dataset_train$LactobacillusDominant <- factor(gsub(' ', '', dataset_train$LactobacillusDominant), levels=c('L.Dominant', 'L.Depleted'))
+
+ # Permute the labels
+ dataset_train$LactobacillusDominant <- sample(dataset_train$LactobacillusDominant)
+ # 3-Fold cross-validation repeated 15 times (same scheme as the observed model)
+ fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                          number = 3, summaryFunction=multiClassSummary,
+                          preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+# mtry set here to a fixed rule of thumb value 1/3 of number of features
+rf_fit <- caret::train(LactobacillusDominant ~ .,
+               data = dataset_train, method='rf', trControl=fit_control, ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+
+return(rf_fit$results)
+}
+
+RFLDepleted_permutationRandomisation <- bplapply(1:1000, FUN = trainRF_LDepleted_PermutationRandomization, dataset=ABPEP_Dataset, metabolite_cols=metabolite_cols,
+                                                BPPARAM = MulticoreParam(RNGseed = 51002))
+RFLDepleted_permutationRandomisation <- as.data.frame(do.call(rbind, RFLDepleted_permutationRandomisation))
+
+write.csv(RFLDepleted_permutationRandomisation, here::here('results', 'RF_LDomvsLDepl_DESI_Permutations.csv'))
+```
+
+## CST I vs III model
+```{r, eval = params$run_permutations}
+trainRF_CSTIvsIII_PermutationRandomization <- function(x, dataset, metabolite_cols) {
+
+  dataset_train <- dataset[, c("CST", metabolite_cols)]
+  dataset_train <- subset(dataset_train, CST %in% c('I', 'III'))
+
+  dataset_train$CST <- factor(dataset_train$CST, levels=c('I', 'III'))
+
+  # Permute the labels
+  dataset_train$CST <- sample(dataset_train$CST)
+  # 3-Fold cross-validation repeated 15 times - 3-fold used instead of 7-fold default due to small number of CST IV in dataset (17 out of 91)
+  fit_control <- trainControl(method = "repeatedcv", repeats=15, classProbs = TRUE,
+                              number = 3, summaryFunction=multiClassSummary,
+                              preProcOptions = c('center', 'scale'), savePredictions=TRUE)
+
+  # ntree set to a "Large" number = 1000
+  # mtry set here to a fixed rule of thumb value 1/3 of number of features
+  rf_fit <- caret::train(CST ~ ., data = dataset_train, method='rf', trControl=fit_control,
+                                ntree=1000, metric='AUC', tuneGrid=data.frame(mtry=dim(dataset_train)[2]/3))
+  return(rf_fit$results)
+}
+
+RF_CSTIvsIII_permutationRandomisation <- bplapply(1:1000, FUN = trainRF_CSTIvsIII_PermutationRandomization, dataset=ABPEP_Dataset, metabolite_cols=metabolite_cols,
+                                                  BPPARAM = MulticoreParam(RNGseed = 51003))
+RF_CSTIvsIII_permutationRandomisation <- as.data.frame(do.call(rbind, RF_CSTIvsIII_permutationRandomisation))
+
+write.csv(RF_CSTIvsIII_permutationRandomisation, here::here('results', 'RF_CSTIvsIII_DESI_Permutations.csv'))
+```
+
+## Load permutation results and compute permutation p-values
+```{r}
+# Read the saved permutation null distributions; missing files give NA.
+read_perm <- function(fname) { f <- here::here('results', fname); if (file.exists(f)) read.csv(f, row.names = 1) else NULL }
+RF_BloodSwab_permutationRandomisation <- read_perm('RF_BloodSwab_DESI_Permutations.csv')
+RFLDepleted_permutationRandomisation  <- read_perm('RF_LDomvsLDepl_DESI_Permutations.csv')
+RF_CSTIvsIII_permutationRandomisation <- read_perm('RF_CSTIvsIII_DESI_Permutations.csv')
+
+# Permutation p-value: (# permuted AUC >= observed AUC + 1) / (n permutations + 1), as in 07_OutcomeRF_BleedingIndependent.Rmd.
+perm_p <- function(perm, observed) { if (is.null(perm)) NA_real_ else (sum(perm$AUC >= observed) + 1) / (nrow(perm) + 1) }
+perm_mean <- function(perm) { if (is.null(perm)) NA_real_ else mean(perm$AUC) }
+permutationPValue_BloodSwab <- perm_p(RF_BloodSwab_permutationRandomisation, bloodSwab_desinegModel$results$AUC)
+permutationPValue_LDepleted <- perm_p(RFLDepleted_permutationRandomisation, LDepleted_desinegModel$results$AUC)
+permutationPValue_CSTIvsIII <- perm_p(RF_CSTIvsIII_permutationRandomisation, CSTIvsIII_desinegModel$results$AUC)
+
+data.frame(Model = c('Presence of blood on swab', 'LDom vs LDepl', 'CST I vs III'),
+           ObservedAUC = c(bloodSwab_desinegModel$results$AUC, LDepleted_desinegModel$results$AUC, CSTIvsIII_desinegModel$results$AUC),
+           PermutedAUC_mean = c(perm_mean(RF_BloodSwab_permutationRandomisation), perm_mean(RFLDepleted_permutationRandomisation), perm_mean(RF_CSTIvsIII_permutationRandomisation)),
+           PermutationPValue = c(permutationPValue_BloodSwab, permutationPValue_LDepleted, permutationPValue_CSTIvsIII))
+```

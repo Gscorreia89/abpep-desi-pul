@@ -1,0 +1,5 @@
+"Test","Pearson chi-square p","Fisher exact p","Cells with expected count < 5"
+"Viable vs adverse | CST (I-V)",6.14593031866824e-05,3.34182185465801e-05,4
+"Viable vs adverse | LDOM vs LDEPL (= CST IV vs others)",0.00982975375536125,0.00949770217646658,1
+"Viable IUP vs EP | CST (I-V)",0.000286456029765549,6.116581615221e-05,6
+"Viable IUP vs EP | LDOM vs LDEPL (= CST IV vs others)",0.00552208254660063,0.00738878787659276,2

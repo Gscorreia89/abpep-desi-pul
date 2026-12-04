@@ -1,0 +1,334 @@
+---
+title: "ABPEP paper code 06: MOFA+ multi-omic integration (Figure 7)"
+output: html_notebook
+---
+
+Produces Figure 7 (A: variance explained per view and factor; B: factor
+vs covariate r2; C/D: top-15 weights for Factors 1 and 3) and prints the variance-explained values quoted in the text.
+
+```{r, setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+dir.create(here::here('results', 'Figures', 'Manuscript'), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Packages
+```{r}
+suppressPackageStartupMessages(library(here))  # silences the "here() starts at <local path>" message
+library(readr)
+library(readxl)
+library(ggplot2)
+library(reshape2)
+library(ggtext)
+library(dplyr)
+library(glue)
+library(propr)
+library(patchwork)
+library(MOFA2)
+```
+
+# Data loading
+
+## Clinical and study metadata
+```{r}
+MetadataFrame <- read_csv(here::here('data', 'ABPEP_Metadata.csv'))
+
+# Relevel factors for plots
+MetadataFrame$Outcome <- factor(MetadataFrame$Outcome, levels=c('Viable IUP', 'Non-viable IUP', 'Failing PUL', 'Persisting PUL', 'Ectopic pregnancy'))
+MetadataFrame$`Vaginal bleeding`  <- factor(MetadataFrame$`Vaginal bleeding`, levels = c('No bleeding (score 0)', 
+                                    'Minimal bleeding (score 1)', 'Moderate bleeding (score 2)', 'Soaked sanitary towel (score 3)', 'Clots or flooding (score 4)'))
+MetadataFrame$`Vaginal bleeding (Y/N)` <- MetadataFrame$`Vaginal bleeding`
+levels(MetadataFrame$`Vaginal bleeding (Y/N)`) <- c('N', 'Y', 'Y', 'Y', 'Y')
+
+MetadataFrame$`Blood on swab (0/+/++/+++)`  <- factor(MetadataFrame$`Blood on swab (0/+/++/+++)`, levels = c('0', '+', '++', '+++'))
+MetadataFrame$`Blood on swab (Y/N)` <- MetadataFrame$`Blood on swab (0/+/++/+++)`
+levels(MetadataFrame$`Blood on swab (Y/N)`) <- c('N', 'Y', 'Y', 'Y')
+
+MetadataFrame$OutcomeViablevsNonViable <- as.character(MetadataFrame$Outcome)
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable == 'Viable IUP'] <- 'Viable'
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable != 'Viable'] <- 'Adverse'
+MetadataFrame$OutcomeViablevsNonViable <- factor(MetadataFrame$OutcomeViablevsNonViable, levels=c('Viable', 'Adverse'))
+```
+
+## 16S community state type (VALENCIA) assignments
+```{r}
+CSTDataFrame <- read_csv(here::here('data', 'ABPEP_VALENCIACST_Assignments.csv'))
+MetadataFrame <- merge(MetadataFrame, CSTDataFrame,by='16SSequence_ID')
+
+LactoDom <- MetadataFrame$CST != 'IV'
+LactoDom[LactoDom == TRUE] <- 'L. Dominant'
+LactoDom[LactoDom == FALSE] <- 'L. Depleted'
+LactoDom <- factor(LactoDom, levels=c('L. Dominant', 'L. Depleted'))
+
+MetadataFrame$LactobacillusDominant <- LactoDom
+```
+
+## 16S species counts: prevalence filter and CLR transform
+```{r}
+sixteenSData  <- read_tsv(here::here('data', 'ABPEP_Species.tsv'), skip = 1)
+
+sixteenSDataMatrix <- sixteenSData[, 2:dim(sixteenSData)[2]]
+
+sampleIDs <- colnames(sixteenSDataMatrix)
+sampleIDs <- as.numeric((sapply(sampleIDs, FUN=function(x){strsplit(x, '-')[[1]][2]})))
+
+speciesIDs <- sixteenSData[, 1]
+sixteenSDataMatrix <- t(sixteenSDataMatrix)
+colnames(sixteenSDataMatrix) <- speciesIDs$`#OTU ID`
+sixteenSData <- bind_cols(`16SSequence_ID`=sampleIDs, sixteenSDataMatrix)
+
+# Estimate prevalence of taxa in dataset.
+# Taxa present in < 15% of samples are excluded before modelling. The CLR is computed on
+# the full table and the low-prevalence columns dropped afterwards.
+nObservations <- colSums(sixteenSData[, 2:dim(sixteenSData)[2]] > 0)
+taxaPrevalence <- nObservations/dim(sixteenSData)[1]
+
+prevalenceThreshold <- 0.15
+taxaExcluded <- names(taxaPrevalence[taxaPrevalence < prevalenceThreshold])
+
+sixteenSData <- sixteenSData[, !(colnames(sixteenSData) %in% taxaExcluded)]
+
+# CLR transform is performed using the propr package
+rho <- propr(sixteenSDataMatrix, metric = "rho", ivar="clr")
+sixteenSData_CLR <- bind_cols(`16SSequence_ID`=sampleIDs, rho@logratio)
+colnames(sixteenSData_CLR) <- c('16SSequence_ID', speciesIDs$`#OTU ID`)
+rownames(sixteenSData_CLR) <- NULL
+
+sixteenSData_CLR <- sixteenSData_CLR[, !(colnames(sixteenSData_CLR) %in% taxaExcluded)]
+
+taxaNameParser <- function(columnName) {
+  parsedName <- unlist(stringi::stri_split(columnName, fixed=';'))
+  species <- stringi::stri_sub(parsedName[7], 4)
+  
+  if (as.logical(grepl('uncultured', species )) | species == '' | as.logical(grepl('marine', species )) | as.logical(grepl('unidentified', species))) {
+    
+    species <- paste0('Genera ', stringi::stri_sub(parsedName[6], 4))
+  }
+  return(species)
+}
+
+colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]  <- as.character(sapply(colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)] , taxaNameParser))
+
+# Names of the retained taxa
+taxa_cols <- setdiff(colnames(sixteenSData_CLR), '16SSequence_ID')
+
+rm(sixteenSDataMatrix, sampleIDs, speciesIDs, nObservations)
+```
+
+## Immune markers
+```{r}
+CytokinesDataFrame <- read_csv(here::here('data', 'ABPEP_Cytokine.csv'))
+# Drop the duplicate dilution columns; the 1:50 dilutions are used for IL1-beta, IL-6, CXCL8/IL-8 and IL1-alpha
+CytokinesDataFrame <- subset(CytokinesDataFrame, select=-c(`CXCL8/IL-8 1:1`, `IL-6`, `IL1-beta`, `IL1-alpha`))
+
+ABPEP_Dataset <- merge(MetadataFrame, CytokinesDataFrame, by=c('DESI_ID', 'ABPEP_ID'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, sixteenSData_CLR, by='16SSequence_ID')
+
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-beta 1:50"] <- "IL1-beta"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL-6 1:50"] <- "IL-6"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "CXCL8/IL-8 1:50"] <- "CXCL8/IL-8"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-alpha 1:50"] <- "IL1-alpha"
+
+# Names of the 15 immune markers, in file order
+immune_cols <- setdiff(colnames(CytokinesDataFrame), c('DESI_ID', 'ABPEP_ID'))
+immune_cols <- sub(' 1:50$', '', immune_cols)
+```
+
+## DESI-MS negative ion mode metabolic profiles
+```{r}
+desiNegativeDataFrame <- read_csv(here::here('data', 'ABPEP_DESI-NEG.csv'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, desiNegativeDataFrame, by.x='ABPEP_ID', by.y='ABPEP_ID')
+
+# Names of the m/z features
+metabolite_cols <- setdiff(colnames(desiNegativeDataFrame), c('SpectrumID', 'DESI_ID', 'ABPEP_ID'))
+
+# Read Metabolite identification sheet
+metID <- read_excel(here::here('data', 'MetID.xlsx'), sheet=3)
+
+stopifnot(length(taxa_cols) == 34, length(immune_cols) == 15,
+          all(c(taxa_cols, immune_cols, metabolite_cols) %in% colnames(ABPEP_Dataset)),
+          nrow(ABPEP_Dataset) == 91)
+
+rm(CytokinesDataFrame, CSTDataFrame, sixteenSData, sixteenSData_CLR, rho, desiNegativeDataFrame, MetadataFrame)
+```
+
+# MOFA+ model (3 views, 5 factors, seed 14155)
+```{r}
+speciesMatrix <- ABPEP_Dataset[, taxa_cols]
+immuneMatrix <- ABPEP_Dataset[, immune_cols]
+metaboMatrix <- ABPEP_Dataset[, metabolite_cols]
+# Replace NA from < LOD with 0
+immuneMatrix[is.na(immuneMatrix)] <- 0
+immuneMatrix <- log(immuneMatrix + 1)
+
+metaboMatrix <- log(metaboMatrix + 1)
+
+mofaDataset <- list(Microbiome=t(as.matrix(speciesMatrix)), Immune=t(as.matrix(immuneMatrix)) , Metabolome=t(as.matrix(metaboMatrix)))
+
+MOFAobject <- create_mofa(mofaDataset)
+
+shortenedMetadata <- ABPEP_Dataset[, c("ABPEP_ID", "Age", "Ethnicity", "Vaginal bleeding", "Outcome", "OutcomeViablevsNonViable", 
+                                       "Blood on swab (Y/N)", "Vaginal bleeding (Y/N)", "GestationalAge", "CST", "LactobacillusDominant")]
+
+colnames(shortenedMetadata)[colnames(shortenedMetadata) =="Vaginal bleeding (Y/N)"] <- 'VaginalBleeding.YN'
+colnames(shortenedMetadata)[colnames(shortenedMetadata) =="Blood on swab (Y/N)"] <- 'BloodSwab.YN'
+
+MOFAobject@samples_metadata <- cbind(MOFAobject@samples_metadata, shortenedMetadata)
+
+data_opts <- get_default_data_options(MOFAobject)
+model_opts <- get_default_model_options(MOFAobject)
+train_opts <- get_default_training_options(MOFAobject)
+train_opts$seed <- 14155
+
+model_opts$spikeslab_weights <- TRUE
+model_opts$num_factors <- 5
+
+MOFAobject <- prepare_mofa(MOFAobject,
+  data_options = data_opts,
+  model_options = model_opts,
+  training_options = train_opts
+)
+
+# The trained model file (tmpMOFA.h5) is written to results. The path is given relative to the repository root
+# (the working directory set in the setup chunk) so that MOFA's log messages do not print a local absolute path.
+MOFAobject <- run_mofa(MOFAobject, outfile = file.path('results', 'tmpMOFA.h5'), use_basilisk = TRUE)
+```
+
+# Figure 7A: variance explained per view and per factor
+```{r}
+r2 <- calculate_variance_explained(MOFAobject)
+
+# Values quoted in the text: total variance explained per view (16S / immune / metabolome)
+# and per-factor variance explained per view (Factor 1 and Factor 3)
+print(r2$r2_total)
+print(r2$r2_per_factor)
+
+VarExpPlot <- plot_variance_explained(MOFAobject, max_r2=30)  + scale_fill_distiller(palette='Purples', direction = 1)  + scale_y_discrete(labels=c("Factor1" = "Factor 1", "Factor2" = "Factor 2",
+                              "Factor3" = "Factor 3", "Factor4" = "Factor 4", "Factor5" = "Factor 5"), limits=rev) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure 7B: variance of each factor explained by CST, blood on swab, PBLAC bleeding and outcome
+```{r}
+# Fit a linear model to extract variance of factor explained by covariate. 
+covariateNames <- c("CST", "BloodSwab.YN", "VaginalBleeding.YN", "Outcome")
+top5Factors <- get_factors(MOFAobject, factors=c(1:5))$group1
+top5Factors <-cbind(MOFAobject@samples_metadata, top5Factors)
+
+r2Matrix <- matrix(nrow=5, ncol=4)
+r2Matrix_pvals <-  matrix(nrow=5, ncol=4)
+    
+covariateIdx <- 1
+for (covariate in covariateNames) {
+  for (factor in 1:5) {
+      currentModel <- lm(get(paste0("Factor", factor)) ~ get(covariate), data=top5Factors)
+      modelSummary <- summary(currentModel)
+      r2Matrix[factor, covariateIdx] <- modelSummary$r.squared
+      r2Matrix_pvals[factor, covariateIdx] <- pf(modelSummary$fstatistic[1],modelSummary$fstatistic[2], modelSummary$fstatistic[3],lower.tail=FALSE)
+  }
+  covariateIdx <- covariateIdx + 1 
+}
+
+r2Matrix <- data.frame(r2Matrix)
+r2Matrix <- cbind(Factor =  c('Factor 1', 'Factor 2', 'Factor 3', 'Factor 4', 'Factor 5'), r2Matrix)
+colnames(r2Matrix) <- c('Factor', 'CST', 'BloodSwab', 'CBAPBleeding', 'Outcome')
+
+r2Matrix_pvals <- data.frame(r2Matrix_pvals)
+r2Matrix_pvals <- cbind(Factor =  c('Factor 1', 'Factor 2', 'Factor 3', 'Factor 4', 'Factor 5'), r2Matrix_pvals)
+colnames(r2Matrix_pvals) <- c('Factor', 'CST', 'BloodSwab', 'CBAPBleeding', 'Outcome')
+
+# Factor-covariate r2 values quoted in the text (Factor 1: outcome, CST; Factor 3: bleeding, outcome)
+print(r2Matrix)
+print(r2Matrix_pvals)
+
+r2Matrix <- melt(r2Matrix, id.vars = c("Factor"))
+r2Matrix$Factor <- factor(r2Matrix$Factor, levels=rev(c('Factor 1', 'Factor 2', 'Factor 3', 'Factor 4', 'Factor 5')))
+
+r2Matrix_pvals <- melt(r2Matrix_pvals, id.vars = c("Factor"))
+r2Matrix_pvals$Factor <- factor(r2Matrix_pvals$Factor, levels=rev(c('Factor 1', 'Factor 2', 'Factor 3', 'Factor 4', 'Factor 5')))
+
+signifMask <- r2Matrix_pvals$value < 0.05
+
+r2Matrix <- cbind(r2Matrix, signifMask=signifMask)
+r2Matrix[r2Matrix$signifMask == FALSE, 'value'] <- NA
+
+Factors_Correlation <- ggplot(r2Matrix, aes(x=variable, y=Factor, fill=value)) + geom_tile(aes(fill=value), col='grey') + theme_light() + scale_fill_distiller(name=expression(r^2), palette='Purples', direction = 1, limits=c(0, 0.5), na.value = 'white') +
+  scale_size_continuous(range=c(5, 15)) + guides(col = 'none', size='none') + xlab(NULL) + ylab(NULL) + scale_x_discrete(labels=c("CST", "Presence\nof blood\non swab", "PBLAC\nbleeding", "Outcome")) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+```
+
+# Figure 7C/7D: top-15 absolute weights per view for Factor 1 and Factor 3
+```{r}
+MOFA_Weights <- get_weights(MOFAobject, scale=T)
+
+TopN <- 15
+
+F1_Microbiome_w <- melt(MOFA_Weights$Microbiome[order(abs(MOFA_Weights$Microbiome[, 1]), decreasing = T)[1:TopN], 1])
+F1_Microbiome_w <- data.frame(cbind(var=rownames(F1_Microbiome_w), value=F1_Microbiome_w$value, Dataset='16S rRNA'))
+F1_Microbiome_w <- F1_Microbiome_w[order(F1_Microbiome_w$value, decreasing=T), ]
+F1_Immune_w <- melt(MOFA_Weights$Immune[order(abs(MOFA_Weights$Immune[, 1]), decreasing = T)[1:TopN], 1])
+F1_Immune_w <- data.frame(cbind(var=rownames(F1_Immune_w), value=F1_Immune_w$value, Dataset='Immune markers'))
+F1_Immune_w <- F1_Immune_w[order(F1_Immune_w$value, decreasing=T), ]
+# For the metabolome use MetID info
+F1_Metabolome_w <- melt(MOFA_Weights$Metabolome[order(abs(MOFA_Weights$Metabolome[, 1]), decreasing = T)[1:TopN], 1])
+F1_Metabolome_w <- data.frame(cbind(var=rownames(F1_Metabolome_w), value=F1_Metabolome_w$value, Dataset='Metabolome'))
+F1_Metabolome_w <- F1_Metabolome_w[order(F1_Metabolome_w$value, decreasing=T), ]
+F1_Metabolome_w$var <- format(as.numeric(F1_Metabolome_w$var), ndigits=3, nsmall=2)
+F1_Metabolome_w$Label <- as.numeric(F1_Metabolome_w$var)
+# Apply the annotations from metabolite ID (match within 10 ppm)
+for (metabolite in 1:nrow(metID)) {
+  matchMz <- which.min(abs(as.numeric(F1_Metabolome_w$Label) - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPpm <- 1e6*(abs(as.numeric(F1_Metabolome_w$Label[matchMz]) - as.numeric(metID[metabolite, 'Observed mass'])) / as.numeric(F1_Metabolome_w$Label[matchMz]))
+  if (errorPpm < 10) {
+    F1_Metabolome_w$var[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+F1_w <- rbind(F1_Microbiome_w, F1_Immune_w, F1_Metabolome_w[, c('var', 'value', 'Dataset')])
+
+F3_Microbiome_w <- melt(MOFA_Weights$Microbiome[order(abs(MOFA_Weights$Microbiome[, 3]), decreasing = T)[1:TopN], 3])
+F3_Microbiome_w <- data.frame(cbind(var=rownames(F3_Microbiome_w), value=F3_Microbiome_w$value, Dataset='16S rRNA'))
+F3_Microbiome_w <- F3_Microbiome_w[order(F3_Microbiome_w$value, decreasing=T), ]
+F3_Immune_w <- melt(MOFA_Weights$Immune[order(abs(MOFA_Weights$Immune[, 3]), decreasing = T)[1:TopN], 3])
+F3_Immune_w <- data.frame(cbind(var=rownames(F3_Immune_w), value=F3_Immune_w$value, Dataset='Immune markers'))
+F3_Immune_w <- F3_Immune_w[order(F3_Immune_w$value, decreasing=T), ]
+F3_Metabolome_w <- melt(MOFA_Weights$Metabolome[order(abs(MOFA_Weights$Metabolome[, 3]), decreasing = T)[1:TopN], 3])
+F3_Metabolome_w <- data.frame(cbind(var=rownames(F3_Metabolome_w), value=F3_Metabolome_w$value, Dataset='Metabolome'))
+F3_Metabolome_w <- F3_Metabolome_w[order(F3_Metabolome_w$value, decreasing=T), ]
+F3_Metabolome_w$var <- format(as.numeric(F3_Metabolome_w$var), ndigits=3, nsmall=2)
+F3_Metabolome_w$Label <- as.numeric(F3_Metabolome_w$var)
+
+# Apply the annotations from metabolite ID (match within 10 ppm)
+for (metabolite in 1:nrow(metID)) {
+  matchMz <- which.min(abs(as.numeric(F3_Metabolome_w$Label) - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPpm <- 1e6*(abs(as.numeric(F3_Metabolome_w$Label[matchMz]) - as.numeric(metID[metabolite, 'Observed mass'])) / as.numeric(F3_Metabolome_w$Label[matchMz]))
+  if (errorPpm < 10) {
+    F3_Metabolome_w$var[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+F3_w <- rbind(F3_Microbiome_w, F3_Immune_w, F3_Metabolome_w[, c('var', 'value', 'Dataset')])
+
+F1_w <- F1_w %>% mutate(ToItaly = (Dataset=="16S rRNA"), parsedVar = if_else(ToItaly, glue("<i>{var}</i>"), glue("{var}")))
+F3_w <- F3_w %>% mutate(ToItaly = (Dataset=="16S rRNA"), parsedVar = if_else(ToItaly, glue("<i>{var}</i>"), glue("{var}")))
+
+F1Plot <- ggplot(F1_w, aes(y=reorder(parsedVar, as.numeric(value)), x=as.numeric(value), fill=Dataset)) + geom_col(col='black')  + theme_light() + facet_wrap(~Dataset, scales = 'free') + ylab(NULL) + xlab('Factor weights') + guides(fill="none") +
+  theme(axis.text.y = ggtext::element_markdown(size=14))  + theme(axis.text.x = element_text(size = 14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16), strip.text.x = element_text(size = 16, color='black'), strip.background = element_rect(fill = "white", colour = "grey", size = 1))
+
+F3Plot <- ggplot(F3_w, aes(y=reorder(parsedVar, as.numeric(value)), x=as.numeric(value), fill=Dataset)) + geom_col(col='black')  + theme_light()  + facet_wrap(~Dataset, scales = 'free') + ylab(NULL) +  xlab('Factor weights') + guides(fill="none") +
+  theme(axis.text.y = ggtext::element_markdown(size=14))  + theme(axis.text.x = element_text(size = 14),
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16), strip.text.x = element_text(size = 16, color='black'), strip.background = element_rect(fill = "white", colour = "grey", size = 1))
+
+weightsPlot <- (F1Plot / F3Plot)
+ggsave(here::here('results', 'Figures', 'MOFA_Weights.png'), weightsPlot, dpi=300, height=9, width=12)
+```
+
+# Figure 7: assembled panel
+```{r}
+MOFAPanel <- (VarExpPlot + Factors_Correlation)
+MOFAPanel <- (MOFAPanel / weightsPlot) + plot_layout(heights = c(1, 3))
+MOFAPanel <- MOFAPanel + plot_annotation(tag_levels = 'A')   & theme(plot.tag = element_text(size = 20))
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_7_MOFA.png'), MOFAPanel, dpi=300, height=14.5, width=16)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_7_MOFA.eps'), MOFAPanel, dpi=300, height=14.5, width=16)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_7_MOFA.svg'), MOFAPanel, dpi=300, height=14.5, width=16)
+```

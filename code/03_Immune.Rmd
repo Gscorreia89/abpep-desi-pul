@@ -1,0 +1,724 @@
+---
+title: "ABPEP – Immune marker analyses (paper outputs)"
+output: html_notebook
+---
+
+Code for the immune marker outputs reported in the manuscript:
+
+* **Figure 2A** – PCA of log-transformed immune markers, coloured by PBLAC bleeding
+* **Figure 2B / 2C** – immune markers vs outcome, unadjusted / adjusted for blood on swab
+* **Figure 3** – immune marker ~ CLR taxa association heatmap, adjusted for blood on swab (the unadjusted heatmap is saved to `results/Figures/` for comparison)
+* **Figure S9A–C** – PCA coloured by outcome; immune markers vs PBLAC / PBOS
+* In-text PERMANOVA p-values (PCA-scores models) and the 10/15 markers with q<0.05
+* CSVs in `results/LinearModels/`
+
+```{r, setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+dir.create(here::here('results', 'Figures', 'Manuscript'), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load required packages
+```{r}
+suppressPackageStartupMessages(library(here))  # silences the "here() starts at <local path>" message
+library(readr)
+library(ggplot2)
+library(dplyr)
+library(BiocParallel)
+library(propr)
+library(ggpubr)
+library(scales)
+library(gt)
+library(ggrepel)
+library(patchwork)
+library(vegan)
+library(pcaMethods)
+library(ComplexHeatmap)
+library(circlize)
+```
+
+# Load the clinical and study metadata
+```{r}
+MetadataFrame <- read_csv(here::here('data', 'ABPEP_Metadata.csv'))
+
+# Relevel factors for plots
+MetadataFrame$Outcome <- factor(MetadataFrame$Outcome, levels=c('Viable IUP', 'Non-viable IUP', 'Failing PUL', 'Persisting PUL', 'Ectopic pregnancy'))
+MetadataFrame$`Vaginal bleeding`  <- factor(MetadataFrame$`Vaginal bleeding`, levels = c('No bleeding (score 0)', 
+                                    'Minimal bleeding (score 1)', 'Moderate bleeding (score 2)', 'Soaked sanitary towel (score 3)', 'Clots or flooding (score 4)'))
+MetadataFrame$`Vaginal bleeding (Y/N)` <- MetadataFrame$`Vaginal bleeding`
+levels(MetadataFrame$`Vaginal bleeding (Y/N)`) <- c('N', 'Y', 'Y', 'Y', 'Y')
+
+MetadataFrame$`Blood on swab (0/+/++/+++)`  <- factor(MetadataFrame$`Blood on swab (0/+/++/+++)`, levels = c('0', '+', '++', '+++'))
+MetadataFrame$`Blood on swab (Y/N)` <- MetadataFrame$`Blood on swab (0/+/++/+++)`
+levels(MetadataFrame$`Blood on swab (Y/N)`) <- c('N', 'Y', 'Y', 'Y')
+
+MetadataFrame$OutcomeViablevsNonViable <- as.character(MetadataFrame$Outcome)
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable == 'Viable IUP'] <- 'Viable'
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable != 'Viable'] <- 'Adverse'
+MetadataFrame$OutcomeViablevsNonViable <- factor(MetadataFrame$OutcomeViablevsNonViable, levels=c('Viable', 'Adverse'))
+```
+
+# Load the 16S Sequencing Community State Type Assignments
+
+```{r}
+# read the CST assignments from the VALENCIA algorithm
+CSTDataFrame <- read_csv(here::here('data', 'ABPEP_VALENCIACST_Assignments.csv'))
+# merge with the clinical data
+MetadataFrame <- merge(MetadataFrame, CSTDataFrame,by='16SSequence_ID')
+
+LactoDom <- MetadataFrame$CST != 'IV'
+LactoDom[LactoDom == TRUE] <- 'L. Dominant'
+LactoDom[LactoDom == FALSE] <- 'L. Depleted'
+LactoDom <- factor(LactoDom, levels=c('L. Dominant', 'L. Depleted'))
+
+MetadataFrame$LactobacillusDominant <- LactoDom
+```
+
+# Load the 16S data counts and perform CLR transform
+```{r}
+# Taxa observed in fewer than 15% of samples are removed before modelling (34 taxa retained).
+
+sixteenSData  <- read_tsv(here::here('data', 'ABPEP_Species.tsv'), skip = 1)
+
+sixteenSDataMatrix <- sixteenSData[, 2:dim(sixteenSData)[2]]
+
+sampleIDs <- colnames(sixteenSDataMatrix)
+sampleIDs <- colnames(sixteenSDataMatrix)
+sampleIDs <- as.numeric((sapply(sampleIDs, FUN=function(x){strsplit(x, '-')[[1]][2]})))
+
+speciesIDs <- sixteenSData[, 1]
+sixteenSDataMatrix <- t(sixteenSDataMatrix)
+colnames(sixteenSDataMatrix) <- speciesIDs$`#OTU ID`
+sixteenSData <- bind_cols(`16SSequence_ID`=sampleIDs, sixteenSDataMatrix)
+
+# Estimate prevalence of taxa in dataset 
+nObservations <- colSums(sixteenSData[, 2:dim(sixteenSData)[2]] > 0)
+taxaPrevalence <- nObservations/dim(sixteenSData)[1]
+
+prevalenceThreshold <- 0.15
+taxaExcluded <- names(taxaPrevalence[taxaPrevalence < prevalenceThreshold])
+
+sixteenSData <- sixteenSData[, !(colnames(sixteenSData) %in% taxaExcluded)]
+
+# CLR transform is performed using the propr package
+rho <- propr(sixteenSDataMatrix, metric = "rho", ivar="clr")
+sixteenSData_CLR <- bind_cols(`16SSequence_ID`=sampleIDs, rho@logratio)
+colnames(sixteenSData_CLR) <- c('16SSequence_ID', speciesIDs$`#OTU ID`)
+rownames(sixteenSData_CLR) <- NULL
+
+sixteenSData_CLR <- sixteenSData_CLR[, !(colnames(sixteenSData_CLR) %in% taxaExcluded)]
+
+taxaNameParser <- function(columnName) {
+  parsedName <- unlist(stringi::stri_split(columnName, fixed=';'))
+  species <- stringi::stri_sub(parsedName[7], 4)
+  
+  if (as.logical(grepl('uncultured', species )) | species == '' | as.logical(grepl('marine', species )) | as.logical(grepl('unidentified', species))) {
+    
+    species <- paste0('Genera ', stringi::stri_sub(parsedName[6], 4))
+  }
+  return(species)
+}
+
+colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]  <- as.character(sapply(colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)] , taxaNameParser))
+
+ABPEP_Dataset <- merge(MetadataFrame, sixteenSData_CLR, by='16SSequence_ID')
+
+rm(sixteenSDataMatrix, sampleIDs, speciesIDs, nObservations)
+```
+
+# Load the immune marker data and build the analysis dataset
+```{r}
+CytokinesDataFrame <- read_csv(here::here('data', 'ABPEP_Cytokine.csv'))
+# Drop the duplicate dilution measurements; the 1:50 dilutions are kept for the
+# four markers measured twice and renamed below
+CytokinesDataFrame <- subset(CytokinesDataFrame, select=-c(`CXCL8/IL-8 1:1`, `IL-6`, `IL1-beta`, `IL1-alpha`))
+
+ABPEP_Dataset <- merge(MetadataFrame, CytokinesDataFrame, by=c('DESI_ID', 'ABPEP_ID'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, sixteenSData_CLR, by='16SSequence_ID')
+
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-beta 1:50"] <- "IL1-beta"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL-6 1:50"] <- "IL-6"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "CXCL8/IL-8 1:50"] <- "CXCL8/IL-8"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-alpha 1:50"] <- "IL1-alpha"
+
+# Name-based column selection
+immune_cols <- setdiff(colnames(CytokinesDataFrame), c('DESI_ID', 'ABPEP_ID'))
+immune_cols <- dplyr::recode(immune_cols,
+                             `IL1-beta 1:50`   = 'IL1-beta',
+                             `IL-6 1:50`       = 'IL-6',
+                             `CXCL8/IL-8 1:50` = 'CXCL8/IL-8',
+                             `IL1-alpha 1:50`  = 'IL1-alpha')
+taxa_cols <- setdiff(colnames(sixteenSData_CLR), '16SSequence_ID')
+
+stopifnot(length(immune_cols) == 15, length(taxa_cols) == 34,
+          all(immune_cols %in% colnames(ABPEP_Dataset)), all(taxa_cols %in% colnames(ABPEP_Dataset)))
+
+cytokineColumnIdx <- match(immune_cols, colnames(ABPEP_Dataset))
+microbeColumnIdx  <- match(taxa_cols, colnames(ABPEP_Dataset))
+```
+
+# PCA analysis of immune mediators
+Five-component PCA; PC1 + PC2 variance is quoted in the text (52.26%).
+```{r}
+cytokineMatrix <- ABPEP_Dataset[, immune_cols]
+
+# Replace NA with 0 (below LOD)
+cytokineMatrix[is.na(cytokineMatrix)] <- 0
+
+cytokineMatrix <- log(cytokineMatrix + 1)
+
+pcaModel <- pcaMethods::pca(cytokineMatrix, nPcs = 5, scale = 'uv')
+PCADataFrame <- cbind(ABPEP_Dataset, pcaModel@scores)
+
+PCALoadings <- data.frame(pcaModel@loadings)
+```
+
+```{r}
+cat(sprintf("PC1: %.2f %%  PC2: %.2f %%  PC1+PC2: %.2f %%\n",
+            pcaModel@R2[1]*100, pcaModel@R2[2]*100, sum(pcaModel@R2[1:2])*100))
+```
+
+# Figure 2A and Figure S9A: PCA score plots
+```{r}
+
+# taken from r-base biplot source 
+scale <- 1
+lam <- pcaModel@sDev
+lam <- lam * sqrt(dim(PCADataFrame)[1])
+lam <- lam^scale
+lam <- t(t(PCALoadings) * lam)
+
+
+defaultColors <- hue_pal()(2)
+
+scorePlot_ViableVsNonViable <- ggplot(PCADataFrame) + geom_point(data=PCADataFrame, aes(x=PC1, y=PC2, col=`OutcomeViablevsNonViable`), size=3) + theme_light() +
+  geom_segment(data = PCALoadings, aes(x = 0, y = 0, xend = (lam[, 1]),
+  yend = (lam[, 2])), arrow = arrow(length = unit(1, "picas")),
+  color = "black", linetype = "dashed", alpha=0.4) + geom_text_repel(data=PCALoadings, aes(x=lam[, 1],y= lam[,2],
+  label = rownames(PCALoadings)), force_pull=1, nudge_y=0, max.overlaps=50) + xlab(paste0('PC1: ', format(pcaModel@R2[1]*100, digits=4), ' %')) +  ylab(paste0('PC2: ', format(pcaModel@R2[2]*100, digits=4), ' %')) + scale_colour_manual(values = c('Viable'=defaultColors[2], 'Adverse'=defaultColors[1]))  + guides(color=guide_legend(title="Outcome")) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+
+scorePlot_PBAC <- ggplot(PCADataFrame) + geom_point(data=PCADataFrame, aes(x=PC1, y=PC2, col=`Vaginal bleeding (Y/N)`), size=3) + theme_light() +
+  geom_segment(data = PCALoadings, aes(x = 0, y = 0, xend = (lam[, 1]),
+  yend = (lam[, 2])), arrow = arrow(length = unit(1, "picas")),
+  color = "black", linetype = "dashed", alpha=0.4) + geom_text_repel(data=PCALoadings, aes(x=lam[, 1],y= lam[,2],
+  label = rownames(PCALoadings)), force_pull=1, nudge_y=0, max.overlaps=50)  + xlab(paste0('PC1: ', format(pcaModel@R2[1]*100, digits=4), ' %')) +  ylab(paste0('PC2: ', format(pcaModel@R2[2]*100, digits=4), ' %')) +  scale_color_manual(values = c('Y'=defaultColors[1], 'N'=defaultColors[2]))  + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16)) + guides(col=guide_legend(title="PBLAC score ≥ 1"))
+```
+
+# In-text PERMANOVA models (Figure 2A / S9A)
+```{r}
+# The PERMANOVA p-values reported in the manuscript (outcome p=1.00e-3, PBLAC p=3.40e-3,
+# PBOS p=2.00e-4) come from these models on the first two PCA scores.
+
+# Models for the first 2 PCA components 
+set.seed(223905806)
+permanova_model <- adonis2(cbind(PCADataFrame$PC1, PCADataFrame$PC2) ~ OutcomeViablevsNonViable, data = PCADataFrame, method='euclidean', permutations=5000,  parallel=6, by='margin')
+set.seed(68490637)
+permanova_model_PBLAC <- adonis2(cbind(PCADataFrame$PC1, PCADataFrame$PC2) ~ OutcomeViablevsNonViable + `Vaginal bleeding (Y/N)`  , data = PCADataFrame, method='euclidean', permutations=5000,
+                           parallel=6, by='margin')
+set.seed(01842975)
+permanova_model_bloodOnSwab <- adonis2(cbind(PCADataFrame$PC1, PCADataFrame$PC2) ~ OutcomeViablevsNonViable + `Blood on swab (Y/N)`  , data = PCADataFrame, method='euclidean', permutations=5000, parallel=6, by='margin')
+
+results_table <-
+  permanova_model %>%
+  gt(rownames_to_stub = TRUE) %>%
+  fmt_number(
+    columns = c(4,5,6),
+    decimals = 3,
+    suffixing = F
+  ) %>%
+  fmt_missing(columns = c(5,6), 
+              missing_text = '')
+gtsave(results_table, here::here('results', 'LinearModels', 'ImmuneMarkers_PCA_PERMANOVA.html'))
+
+
+
+results_table <-
+  permanova_model_PBLAC %>%
+  gt(rownames_to_stub = TRUE) %>%
+  fmt_number(
+    columns = c(4,5,6),
+    decimals = 3,
+    suffixing = F
+  ) %>%
+  fmt_missing(columns = c(5,6), 
+              missing_text = '')
+gtsave(results_table, here::here('results', 'LinearModels', 'ImmuneMarkers_PCA_PERMANOVA_PBLAC.html'))
+
+results_table <-
+  permanova_model_bloodOnSwab %>%
+  gt(rownames_to_stub = TRUE) %>%
+  fmt_number(
+    columns = c(4,5,6),
+    decimals = 3,
+    suffixing = F
+  ) %>%
+  fmt_missing(columns = c(5,6), 
+              missing_text = '')
+gtsave(results_table, here::here('results', 'LinearModels', 'ImmuneMarkers_PCA_PERMANOVA_SwabBlood.html'))
+```
+
+# Figure 2B: immune markers vs outcome (unadjusted)
+Ten of fifteen markers reach BH q < 0.05 (in-text statement).
+
+```{r}
+# Define a linear regression model to perform ANOVA of cytokine ~ outcome
+lmModelsOutcomeCytokine <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ OutcomeViablevsNonViable, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(ImmuneMarker=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+
+multicoreParam <- MulticoreParam()
+multipleRegression_CytokineOutcome <- bplapply(cytokineColumnIdx, FUN = lmModelsOutcomeCytokine, dataSet=ABPEP_Dataset)
+multipleRegression_CytokineOutcome <- as.data.frame(do.call(rbind, multipleRegression_CytokineOutcome))
+multipleRegression_CytokineOutcome$`BH q-value` <- p.adjust(as.numeric(multipleRegression_CytokineOutcome$`p-value`), method='BH')
+
+write.csv(multipleRegression_CytokineOutcome, here::here('results', 'LinearModels', 'MultipleRegression_CytokineOutcome.csv'))
+```
+
+```{r}
+cat("Immune markers with BH q < 0.05 (outcome, unadjusted):",
+    sum(as.numeric(multipleRegression_CytokineOutcome$`BH q-value`) < 0.05), "of",
+    nrow(multipleRegression_CytokineOutcome), "\n")
+```
+
+### Forest plot
+
+```{r}
+lmModelsOutcomeCytokine <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~ OutcomeViablevsNonViable, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(ImmuneMarker=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+lmModels_OutcomeSimplified <- bplapply(cytokineColumnIdx, FUN = lmModelsOutcomeCytokine, dataSet=ABPEP_Dataset)
+lmModels_OutcomeSimplified <- as.data.frame(do.call(rbind, lmModels_OutcomeSimplified))
+lmModels_OutcomeSimplified[, 2:ncol(lmModels_OutcomeSimplified)] <- apply(lmModels_OutcomeSimplified[, 2:ncol(lmModels_OutcomeSimplified)], 2, as.numeric)
+lmModels_OutcomeSimplified$EstimateLabel <- sprintf("%.*f", 2, lmModels_OutcomeSimplified$Estimate)
+lmModels_OutcomeSimplified <- merge(lmModels_OutcomeSimplified, multipleRegression_CytokineOutcome[, c("ImmuneMarker", "BH q-value")], by='ImmuneMarker')
+
+lmModels_OutcomeSimplified[lmModels_OutcomeSimplified$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_OutcomeSimplified[lmModels_OutcomeSimplified$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+
+orderEstimate <- order(lmModels_OutcomeSimplified$Estimate, decreasing = T)
+
+forestPlot_Outcome <- ggplot(lmModels_OutcomeSimplified[orderEstimate, ], aes(x=ImmuneMarker, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_OutcomeSimplified[orderEstimate, ]$ImmuneMarker)) + xlab('Immune Marker') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue')  + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+```
+
+# Figure 2C: immune markers vs outcome adjusted for blood on swab
+
+```{r}
+# Define a linear regression model to perform ANOVA of cytokine ~ outcome
+lmModelsOutcomeCytokine <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ OutcomeViablevsNonViable + `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(ImmuneMarker=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+
+multicoreParam <- MulticoreParam()
+multipleRegression_CytokineOutcome <- bplapply(cytokineColumnIdx, FUN = lmModelsOutcomeCytokine, dataSet=ABPEP_Dataset)
+multipleRegression_CytokineOutcome <- as.data.frame(do.call(rbind, multipleRegression_CytokineOutcome))
+multipleRegression_CytokineOutcome$`BH q-value` <- p.adjust(as.numeric(multipleRegression_CytokineOutcome$`p-value`), method='BH')
+
+write.csv(multipleRegression_CytokineOutcome, here::here('results', 'LinearModels', 'MultipleRegression_CytokineOutcome_AdjustedForBloodSwab.csv'))
+```
+
+### Forest plot and Figure 2 panel
+
+```{r}
+lmModelsOutcomeCytokine <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~ OutcomeViablevsNonViable + `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(ImmuneMarker=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+lmModels_OutcomeSimplified <- bplapply(cytokineColumnIdx, FUN = lmModelsOutcomeCytokine, dataSet=ABPEP_Dataset)
+lmModels_OutcomeSimplified <- as.data.frame(do.call(rbind, lmModels_OutcomeSimplified))
+lmModels_OutcomeSimplified[, 2:ncol(lmModels_OutcomeSimplified)] <- apply(lmModels_OutcomeSimplified[, 2:ncol(lmModels_OutcomeSimplified)], 2, as.numeric)
+lmModels_OutcomeSimplified$EstimateLabel <- sprintf("%.*f", 2, lmModels_OutcomeSimplified$Estimate)
+lmModels_OutcomeSimplified <- merge(lmModels_OutcomeSimplified, multipleRegression_CytokineOutcome[, c("ImmuneMarker", "BH q-value")], by='ImmuneMarker')
+
+lmModels_OutcomeSimplified[lmModels_OutcomeSimplified$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_OutcomeSimplified[lmModels_OutcomeSimplified$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+
+orderEstimate <- order(lmModels_OutcomeSimplified$Estimate, decreasing = T)
+
+forestPlot_Outcome_AdjustedBleeding <- ggplot(lmModels_OutcomeSimplified[orderEstimate, ], aes(x=ImmuneMarker, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_OutcomeSimplified[orderEstimate, ]$ImmuneMarker)) + xlab('Immune Marker') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue')  + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+
+cytokines_Figure2 <- scorePlot_PBAC / (forestPlot_Outcome | forestPlot_Outcome_AdjustedBleeding)   + plot_annotation(tag_levels = 'A') & theme(plot.tag = element_text(size = 20)) 
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_2_ImmuneMarkersOutcomeBleeding.png'), cytokines_Figure2, dpi=300, height=16, width=14)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_2_ImmuneMarkersOutcomeBleeding.eps'), cytokines_Figure2, dpi=300, height=16, width=14)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_2_ImmuneMarkersOutcomeBleeding.svg'), cytokines_Figure2, dpi=300, height=16, width=14)
+```
+
+# Figure S9B: immune markers vs PBLAC bleeding (score ≥ 1)
+
+```{r}
+# Define a linear regression model to perform ANOVA of cytokines ~ blood
+lmModelsCytokine_PBLAC  <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ `Vaginal bleeding (Y/N)`, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(ImmuneMarker=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+
+multicoreParam <- MulticoreParam()
+multipleRegression_Cytokine_PBLAC <- bplapply(cytokineColumnIdx, FUN = lmModelsCytokine_PBLAC, dataSet=ABPEP_Dataset)
+multipleRegression_Cytokine_PBLAC  <- as.data.frame(do.call(rbind, multipleRegression_Cytokine_PBLAC))
+multipleRegression_Cytokine_PBLAC$`BH q-value` <- p.adjust(as.numeric(multipleRegression_Cytokine_PBLAC$`p-value`), method='BH')
+
+write.csv(multipleRegression_Cytokine_PBLAC, here::here('results', 'LinearModels', 'MultipleRegression_Cytokine_PBLAC.csv'))
+```
+
+### Forest plot
+
+```{r}
+lmModelPBLACCytokine <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~  `Vaginal bleeding (Y/N)`, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(ImmuneMarker=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+lmModels_PBLAC <- bplapply(cytokineColumnIdx, FUN = lmModelPBLACCytokine, dataSet=ABPEP_Dataset)
+lmModels_PBLAC <- as.data.frame(do.call(rbind, lmModels_PBLAC))
+lmModels_PBLAC[, 2:ncol(lmModels_PBLAC)] <- apply(lmModels_PBLAC[, 2:ncol(lmModels_PBLAC)], 2, as.numeric)
+lmModels_PBLAC$EstimateLabel <- sprintf("%.*f", 2, lmModels_PBLAC$Estimate)
+lmModels_PBLAC <- merge(lmModels_PBLAC, multipleRegression_Cytokine_PBLAC[, c("ImmuneMarker", "BH q-value")], by='ImmuneMarker')
+
+lmModels_PBLAC[lmModels_PBLAC$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_PBLAC[lmModels_PBLAC$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+
+orderEstimate <- order(lmModels_PBLAC$Estimate, decreasing = T)
+
+forestPlot_Outcome_PBLAC <- ggplot(lmModels_PBLAC[orderEstimate, ], aes(x=ImmuneMarker, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_PBLAC[orderEstimate, ]$ImmuneMarker)) + xlab('Immune Marker') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue')  + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+
+```
+
+# Figure S9C: immune markers vs blood on swab (PBOS)
+
+```{r}
+# Define a linear regression model to perform ANOVA of cytokines ~ blood
+lmModelsCytokine_bloodSwab  <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(ImmuneMarker=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+
+multicoreParam <- MulticoreParam()
+multipleRegression_Cytokine_BloodSwab <- bplapply(cytokineColumnIdx, FUN = lmModelsCytokine_bloodSwab, dataSet=ABPEP_Dataset)
+multipleRegression_Cytokine_BloodSwab  <- as.data.frame(do.call(rbind, multipleRegression_Cytokine_BloodSwab))
+multipleRegression_Cytokine_BloodSwab$`BH q-value` <- p.adjust(as.numeric(multipleRegression_Cytokine_BloodSwab$`p-value`), method='BH')
+
+write.csv(multipleRegression_Cytokine_BloodSwab, here::here('results', 'LinearModels', 'MultipleRegression_Cytokine_BloodSwab.csv'))
+```
+
+### Forest plot and Figure S9 panel
+
+```{r}
+lmModelBloodSwabCytokine <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~  `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(ImmuneMarker=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+lmModels_BloodSwab <- bplapply(cytokineColumnIdx, FUN = lmModelBloodSwabCytokine, dataSet=ABPEP_Dataset)
+lmModels_BloodSwab <- as.data.frame(do.call(rbind, lmModels_BloodSwab))
+lmModels_BloodSwab[, 2:ncol(lmModels_BloodSwab)] <- apply(lmModels_BloodSwab[, 2:ncol(lmModels_BloodSwab)], 2, as.numeric)
+lmModels_BloodSwab$EstimateLabel <- sprintf("%.*f", 2, lmModels_BloodSwab$Estimate)
+lmModels_BloodSwab <- merge(lmModels_BloodSwab, multipleRegression_Cytokine_BloodSwab[, c("ImmuneMarker", "BH q-value")], by='ImmuneMarker')
+
+lmModels_BloodSwab[lmModels_BloodSwab$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_BloodSwab[lmModels_BloodSwab$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+
+orderEstimate <- order(lmModels_BloodSwab$Estimate, decreasing = T)
+
+forestPlot_Outcome_BloodSwab <- ggplot(lmModels_BloodSwab[orderEstimate, ], aes(x=ImmuneMarker, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_BloodSwab[orderEstimate, ]$ImmuneMarker)) + xlab('Immune Marker') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue')  + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+
+cytokinesBleedingSI <- scorePlot_ViableVsNonViable / (forestPlot_Outcome_PBLAC | forestPlot_Outcome_BloodSwab)   + plot_annotation(tag_levels = 'A') & theme(plot.tag = element_text(size = 20)) 
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S09_ImmunePCA_Bleeding.png'), cytokinesBleedingSI, dpi=300, height=16, width=14)
+```
+
+# Unadjusted immune marker ~ CLR-transformed taxa linear models (comparison for Figure 3)
+The in-text unadjusted r² values (e.g. P. bivia / TNF-α, S. anginosus / ICAM-1) come from these CSVs.
+
+```{r}
+# Define a linear regression model to perform lm models of log(cytokine) ~ CLR taxa
+lmModelsContinuous <- function(dataSet, xIdx, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  currXVar <- colnames(dataSet)[xIdx]
+  
+  linearModel <- lm(log(get(currYVar) + 1) ~ get(currXVar), data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  ModelResults <- c(Species=currXVar, ImmuneMarker=currYVar, `r2`=Modelsummary$r.squared, `t-statistic` = Modelsummary$coefficients[2, 3], `p-value` = Modelsummary$coefficients[2, 4])
+  return(ModelResults)
+}
+
+
+resultsDataFrame_tstats <- c()
+resultsDataFrame_r2 <- c()
+resultsDataFrame_pval <- c()
+resultsDataFrame_qval <- c()
+
+for (cytokineIdx in cytokineColumnIdx) {
+  
+    multicoreParam <- MulticoreParam()
+    multipleRegression <- bplapply(microbeColumnIdx, FUN = lmModelsContinuous, dataSet=ABPEP_Dataset, yIdx=cytokineIdx)
+    multipleRegression <- as.data.frame(do.call(rbind, multipleRegression))
+    multipleRegression$`BH q-value` <- p.adjust(as.numeric(multipleRegression$`p-value`), method='BH')
+
+    resultsDataFrame_tstats <- cbind(resultsDataFrame_tstats, multipleRegression$`t-statistic`)
+    resultsDataFrame_r2 <- cbind(resultsDataFrame_r2, multipleRegression$`r2`)
+    resultsDataFrame_pval <- cbind(resultsDataFrame_pval, multipleRegression$`p-value`)
+    resultsDataFrame_qval <- cbind(resultsDataFrame_qval, multipleRegression$`BH q-value`)
+    
+  }
+  colnames(resultsDataFrame_r2) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+  colnames(resultsDataFrame_tstats) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+  colnames(resultsDataFrame_pval) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+  colnames(resultsDataFrame_qval) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+
+  resultsDataFrame_r2 <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_r2)
+  resultsDataFrame_tstats <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_tstats)
+  resultsDataFrame_pval <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_pval)
+  resultsDataFrame_qval <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_qval)
+  
+  write.csv(resultsDataFrame_r2, here::here('results', 'LinearModels', 'Cytokine_Species_r2.csv'))
+  write.csv(resultsDataFrame_tstats, here::here('results', 'LinearModels', 'Cytokine_Species_tstats.csv'))
+  write.csv(resultsDataFrame_pval, here::here('results', 'LinearModels', 'Cytokine_Species_pval.csv'))
+  write.csv(resultsDataFrame_qval, here::here('results', 'LinearModels', 'Cytokine_Species_BHqval.csv'))
+```
+
+## Prepare the unadjusted heatmap
+
+```{r}
+plotR2Frame <- resultsDataFrame_r2
+plotTstatFrame <- resultsDataFrame_tstats
+plotQvalFrame <- matrix(as.numeric(resultsDataFrame_qval[, 2:ncol(resultsDataFrame_qval)]), nrow=nrow(plotR2Frame))
+
+heatmapData <- matrix(as.numeric(plotR2Frame[, 2:ncol(plotR2Frame)])*sign(as.numeric(plotTstatFrame[, 2:ncol(plotTstatFrame)])), nrow=nrow(plotR2Frame))
+colnames(heatmapData) <- colnames(plotTstatFrame)[2:ncol(plotTstatFrame)]
+rownames(heatmapData) <- plotTstatFrame[, 'Species']
+```
+
+## Draw and save the unadjusted heatmap
+```{r}
+
+ht_opt("DENDROGRAM_PADDING" = unit(27, 'mm'))
+
+maxCol <- max(abs(as.numeric(heatmapData)))
+breaks = seq(-maxCol, maxCol, length.out = 100)
+
+library(circlize)
+col_fun = colorRamp2(c(-maxCol, 0, maxCol), c("steelblue4", "white", "firebrick"))
+
+
+Species_Immune_Heatmap <- Heatmap(heatmapData, col=col_fun, 
+        heatmap_legend_param = list(title=expression("r-squared  x sign("~beta~ ")"),  
+        labels_gp = gpar(fontsize = 16),  
+        title_gp = gpar(fontsize = 18, fontface = "bold")),
+        row_names_gp = gpar(fontsize = 16, fontface="italic"),
+        column_names_gp = gpar(fontsize = 16),
+        rect_gp = gpar(col = "white", lwd = 1),  show_column_dend = TRUE,  show_row_dend = TRUE, 
+        row_names_side = "left", column_names_side = "top", 
+        cell_fun = function(j, i, x, y, width, height, fill) {
+          gb = textGrob("*")
+	        gb_w = convertWidth(grobWidth(gb), "mm")
+	        gb_h = convertHeight(grobHeight(gb), "mm")
+          if (plotQvalFrame[i, j] < 0.05) {grid.text('*', x, y - 0.5*gb_h, gp = gpar(fontsize = 20)) }}
+        )
+
+png(file=here::here('results', 'Figures', 'LinearModels_ImmuneMarkers_Microbiome_Association_ComplexHeatmap.png'), width = 1200, height=1400)
+draw(Species_Immune_Heatmap)
+dev.off()
+
+svg(file=here::here('results', 'Figures', 'LinearModels_ImmuneMarkers_Microbiome_Association_ComplexHeatmap.svg'), width = 18, height=25)
+draw(Species_Immune_Heatmap)
+dev.off()
+```
+
+# Figure 3: immune marker ~ CLR taxa models adjusted for presence of blood on swab
+Each model is log(cytokine + 1) ~ clr(taxon) + presence of blood on swab.
+The heatmap colour is the partial r-squared of the taxon term (variance in the immune marker explained by the taxon
+after accounting for blood) multiplied by the sign of its coefficient; stars mark BH-FDR q < 0.05 for the taxon term,
+with BH correction applied separately for each immune mediator. All 34 taxa x 15 immune markers are
+shown (no feature selection). Full and reduced models are fitted on the same complete cases.
+```{r}
+lmModelsContinuous_bloodAdj <- function(dataSet, xIdx, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  currXVar <- colnames(dataSet)[xIdx]
+  
+  modelFrame <- data.frame(y = log(dataSet[[yIdx]] + 1), x = dataSet[[xIdx]], blood = dataSet$`Blood on swab (Y/N)`)
+  modelFrame <- modelFrame[complete.cases(modelFrame), ]
+  
+  fullModel    <- lm(y ~ x + blood, data=modelFrame)
+  reducedModel <- lm(y ~ blood, data=modelFrame)
+  
+  Modelsummary <- summary(fullModel)
+  # partial r-squared of the taxon term: proportion of the residual variance (after blood) explained by the taxon
+  partialR2 <- (deviance(reducedModel) - deviance(fullModel)) / deviance(reducedModel)
+  ModelResults <- c(Species=currXVar, ImmuneMarker=currYVar, `r2`=partialR2, `t-statistic` = Modelsummary$coefficients[2, 3], `p-value` = Modelsummary$coefficients[2, 4])
+  return(ModelResults)
+}
+
+resultsDataFrame_tstats_adj <- c()
+resultsDataFrame_r2_adj <- c()
+resultsDataFrame_pval_adj <- c()
+resultsDataFrame_qval_adj <- c()
+
+for (cytokineIdx in cytokineColumnIdx) {
+  
+    multipleRegression <- bplapply(microbeColumnIdx, FUN = lmModelsContinuous_bloodAdj, dataSet=ABPEP_Dataset, yIdx=cytokineIdx)
+    multipleRegression <- as.data.frame(do.call(rbind, multipleRegression))
+    multipleRegression$`BH q-value` <- p.adjust(as.numeric(multipleRegression$`p-value`), method='BH')
+
+    resultsDataFrame_tstats_adj <- cbind(resultsDataFrame_tstats_adj, multipleRegression$`t-statistic`)
+    resultsDataFrame_r2_adj <- cbind(resultsDataFrame_r2_adj, multipleRegression$`r2`)
+    resultsDataFrame_pval_adj <- cbind(resultsDataFrame_pval_adj, multipleRegression$`p-value`)
+    resultsDataFrame_qval_adj <- cbind(resultsDataFrame_qval_adj, multipleRegression$`BH q-value`)
+}
+colnames(resultsDataFrame_r2_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+colnames(resultsDataFrame_tstats_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+colnames(resultsDataFrame_pval_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+colnames(resultsDataFrame_qval_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+
+resultsDataFrame_r2_adj <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_r2_adj)
+resultsDataFrame_tstats_adj <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_tstats_adj)
+resultsDataFrame_pval_adj <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_pval_adj)
+resultsDataFrame_qval_adj <- cbind(Species=colnames(ABPEP_Dataset)[microbeColumnIdx], resultsDataFrame_qval_adj)
+
+write.csv(resultsDataFrame_r2_adj, here::here('results', 'LinearModels', 'Cytokine_Species_BloodAdjusted_r2.csv'))
+write.csv(resultsDataFrame_tstats_adj, here::here('results', 'LinearModels', 'Cytokine_Species_BloodAdjusted_tstats.csv'))
+write.csv(resultsDataFrame_pval_adj, here::here('results', 'LinearModels', 'Cytokine_Species_BloodAdjusted_pval.csv'))
+write.csv(resultsDataFrame_qval_adj, here::here('results', 'LinearModels', 'Cytokine_Species_BloodAdjusted_BHqval.csv'))
+
+# Summary of how the adjustment changes the number of significant associations
+cat('Unadjusted: taxon x immune-marker pairs with q < 0.05:', sum(as.numeric(resultsDataFrame_qval[, -1]) < 0.05), '\n')
+cat('Blood-adjusted: taxon x immune-marker pairs with q < 0.05:', sum(as.numeric(resultsDataFrame_qval_adj[, -1]) < 0.05), '\n')
+
+# Pairs quoted in the Results text: unadjusted r2 / q vs blood-adjusted partial r2 / q
+quotedPairs <- data.frame(Species = c('Prevotella_bivia', 'Prevotella_bivia', 'Sneathia_amnii', 'Sneathia_amnii',
+                                      rep('Streptococcus_anginosus', 5)),
+                          ImmuneMarker = c('TNF-alpha', 'MMP-1', 'IL1-alpha', 'LIF',
+                                           'TNF-alpha', 'IFN-gamma', 'IL-10', 'ICAM-1', 'MMP-1'))
+rowIdx <- match(quotedPairs$Species, resultsDataFrame_r2[, 'Species'])
+quotedPairs$r2 <- round(as.numeric(resultsDataFrame_r2[cbind(rowIdx, match(quotedPairs$ImmuneMarker, colnames(resultsDataFrame_r2)))]), 3)
+quotedPairs$q <- signif(as.numeric(resultsDataFrame_qval[cbind(rowIdx, match(quotedPairs$ImmuneMarker, colnames(resultsDataFrame_qval)))]), 2)
+quotedPairs$partial_r2_adj <- round(as.numeric(resultsDataFrame_r2_adj[cbind(rowIdx, match(quotedPairs$ImmuneMarker, colnames(resultsDataFrame_r2_adj)))]), 3)
+quotedPairs$q_adj <- signif(as.numeric(resultsDataFrame_qval_adj[cbind(rowIdx, match(quotedPairs$ImmuneMarker, colnames(resultsDataFrame_qval_adj)))]), 2)
+quotedPairs
+```
+
+## Figure 3 heatmap
+```{r}
+plotR2Frame_adj <- resultsDataFrame_r2_adj
+plotTstatFrame_adj <- resultsDataFrame_tstats_adj
+plotQvalFrame_adj <- matrix(as.numeric(resultsDataFrame_qval_adj[, 2:ncol(resultsDataFrame_qval_adj)]), nrow=nrow(plotR2Frame_adj))
+
+heatmapData_adj <- matrix(as.numeric(plotR2Frame_adj[, 2:ncol(plotR2Frame_adj)])*sign(as.numeric(plotTstatFrame_adj[, 2:ncol(plotTstatFrame_adj)])), nrow=nrow(plotR2Frame_adj))
+colnames(heatmapData_adj) <- colnames(plotTstatFrame_adj)[2:ncol(plotTstatFrame_adj)]
+rownames(heatmapData_adj) <- plotTstatFrame_adj[, 'Species']
+
+maxCol_adj <- max(abs(as.numeric(heatmapData_adj)))
+cat('Colour scale: +/-', signif(maxCol_adj, 3), '| range:', signif(range(heatmapData_adj), 3), '\n')
+col_fun_adj = colorRamp2(c(-maxCol_adj, 0, maxCol_adj), c("steelblue4", "white", "firebrick"))
+
+Species_Immune_Heatmap_adj <- Heatmap(heatmapData_adj, col=col_fun_adj, 
+        heatmap_legend_param = list(title=expression("partial r-squared  x sign("~beta~ ")"),  
+        labels_gp = gpar(fontsize = 16),  
+        title_gp = gpar(fontsize = 18, fontface = "bold")),
+        row_names_gp = gpar(fontsize = 16, fontface="italic"),
+        column_names_gp = gpar(fontsize = 16),
+        rect_gp = gpar(col = "white", lwd = 1),  show_column_dend = TRUE,  show_row_dend = TRUE, 
+        row_names_side = "left", column_names_side = "top", 
+        cell_fun = function(j, i, x, y, width, height, fill) {
+          gb = textGrob("*")
+	        gb_h = convertHeight(grobHeight(gb), "mm")
+          if (plotQvalFrame_adj[i, j] < 0.05) {grid.text('*', x, y - 0.5*gb_h, gp = gpar(fontsize = 20)) }}
+        )
+
+png(file=here::here('results', 'Figures', 'Manuscript', 'Figure_3_ImmuneTaxaHeatmap_BloodAdjusted.png'), width = 1200, height=1400)
+draw(Species_Immune_Heatmap_adj)
+dev.off()
+
+svg(file=here::here('results', 'Figures', 'Manuscript', 'Figure_3_ImmuneTaxaHeatmap_BloodAdjusted.svg'), width = 18, height=25)
+draw(Species_Immune_Heatmap_adj)
+dev.off()
+```

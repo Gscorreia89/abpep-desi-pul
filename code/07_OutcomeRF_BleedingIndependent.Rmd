@@ -1,0 +1,340 @@
+---
+title: "ABPEP - Random Forest prediction of pregnancy outcome independent of vaginal bleeding (Figure S13)"
+output: html_notebook
+params:
+  run_permutations: false
+  n_perm: 100
+---
+
+Tests whether the molecular profiles carry information on pregnancy outcome (Viable IUP vs adverse outcome) beyond
+vaginal bleeding. Data loading and transformations are identical to notebook 05 (log(x + 1) for immune markers and
+DESI-MS features, clr for taxa), and the Random Forest settings match the notebook 05 classifiers (1000 trees,
+mtry = p/3, stratified 7-fold CV repeated 15 times). Resampling is done in an explicit loop so that every
+pre-processing step is fitted on the training folds only.
+
+Random Forest classifiers are trained on four feature sets: metabolome (DESI-MS negative mode), immune markers,
+16S taxa (clr) and all three combined.
+
+1. **Stratified models** (Figure S13A): classifiers trained on all samples (n = 91), only on samples without blood on
+   the swab (PBOS = No, n = 58) and only on samples with PBLAC = 0 (n = 33; 5-fold CV because of the sample size).
+2. **Added value over bleeding** (Figure S13B): the out-of-fold Random Forest score of each all-sample model is added
+   to a logistic regression of outcome on PBOS and the PBLAC score; the likelihood-ratio test and the change in AUC
+   quantify what the molecular data add beyond bleeding.
+
+Immune marker concentrations are missing for 50 of 1365 cells (26 samples have at least one missing marker); they are
+median-imputed inside each training fold so that all samples are retained.
+
+
+```{r, setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+dir.create(here::here('results', 'Figures', 'Manuscript'), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load required packages
+```{r}
+suppressPackageStartupMessages(library(here))  # silences the "here() starts at <local path>" message
+library(readr)
+library(ggplot2)
+library(dplyr)
+library(propr)
+library(patchwork)
+
+library(caret)
+library(pROC)
+
+library(BiocParallel)
+```
+
+# Dataset import
+### Load the clinical and study metadata
+```{r}
+MetadataFrame <- read_csv(here::here('data', 'ABPEP_Metadata.csv'))
+
+# Relevel factors for plots
+MetadataFrame$Outcome <- factor(MetadataFrame$Outcome, levels=c('Viable IUP', 'Non-viable IUP', 'Failing PUL', 'Persisting PUL', 'Ectopic pregnancy'))
+MetadataFrame$`Vaginal bleeding`  <- factor(MetadataFrame$`Vaginal bleeding`, levels = c('No bleeding (score 0)',
+                                    'Minimal bleeding (score 1)', 'Moderate bleeding (score 2)', 'Soaked sanitary towel (score 3)', 'Clots or flooding (score 4)'))
+MetadataFrame$`Vaginal bleeding (Y/N)` <- MetadataFrame$`Vaginal bleeding`
+levels(MetadataFrame$`Vaginal bleeding (Y/N)`) <- c('N', 'Y', 'Y', 'Y', 'Y')
+
+MetadataFrame$`Blood on swab (0/+/++/+++)`  <- factor(MetadataFrame$`Blood on swab (0/+/++/+++)`, levels = c('0', '+', '++', '+++'))
+MetadataFrame$`Blood on swab (Y/N)` <- MetadataFrame$`Blood on swab (0/+/++/+++)`
+levels(MetadataFrame$`Blood on swab (Y/N)`) <- c('N', 'Y', 'Y', 'Y')
+
+MetadataFrame$OutcomeViablevsNonViable <- as.character(MetadataFrame$Outcome)
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable == 'Viable IUP'] <- 'Viable'
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable != 'Viable'] <- 'Adverse'
+MetadataFrame$OutcomeViablevsNonViable <- factor(MetadataFrame$OutcomeViablevsNonViable, levels=c('Viable', 'Adverse'))
+```
+
+### Load the 16S Sequencing Community State Type Assignments
+```{r}
+# read the CST assignments from the VALENCIA algorithm
+CSTDataFrame <- read_csv(here::here('data', 'ABPEP_VALENCIACST_Assignments.csv'))
+# merge with the clinical data
+MetadataFrame <- merge(MetadataFrame, CSTDataFrame,by='16SSequence_ID')
+
+LactoDom <- MetadataFrame$CST != 'IV'
+LactoDom[LactoDom == TRUE] <- 'L. Dominant'
+LactoDom[LactoDom == FALSE] <- 'L. Depleted'
+LactoDom <- factor(LactoDom, levels=c('L. Dominant', 'L. Depleted'))
+
+MetadataFrame$LactobacillusDominant <- LactoDom
+```
+
+### Load the 16S data counts and perform CLR transform
+```{r}
+sixteenSData  <- read_tsv(here::here('data', 'ABPEP_Species.tsv'), skip = 1)
+
+sixteenSDataMatrix <- sixteenSData[, 2:dim(sixteenSData)[2]]
+
+sampleIDs <- colnames(sixteenSDataMatrix)
+sampleIDs <- as.numeric((sapply(sampleIDs, FUN=function(x){strsplit(x, '-')[[1]][2]})))
+
+speciesIDs <- sixteenSData[, 1]
+sixteenSDataMatrix <- t(sixteenSDataMatrix)
+colnames(sixteenSDataMatrix) <- speciesIDs$`#OTU ID`
+sixteenSData <- bind_cols(`16SSequence_ID`=sampleIDs, sixteenSDataMatrix)
+
+# Estimate prevalence of taxa in dataset
+# Taxa observed in fewer than 15% of samples are removed before modelling.
+nObservations <- colSums(sixteenSData[, 2:dim(sixteenSData)[2]] > 0)
+taxaPrevalence <- nObservations/dim(sixteenSData)[1]
+
+prevalenceThreshold <- 0.15
+taxaExcluded <- names(taxaPrevalence[taxaPrevalence < prevalenceThreshold])
+
+sixteenSData <- sixteenSData[, !(colnames(sixteenSData) %in% taxaExcluded)]
+
+# CLR transform is performed using the propr package (on the full table; low-prevalence columns dropped afterwards)
+rho <- propr(sixteenSDataMatrix, metric = "rho", ivar="clr")
+sixteenSData_CLR <- bind_cols(`16SSequence_ID`=sampleIDs, rho@logratio)
+colnames(sixteenSData_CLR) <- c('16SSequence_ID', speciesIDs$`#OTU ID`)
+rownames(sixteenSData_CLR) <- NULL
+
+sixteenSData_CLR <- sixteenSData_CLR[, !(colnames(sixteenSData_CLR) %in% taxaExcluded)]
+
+taxaNameParser <- function(columnName) {
+  parsedName <- unlist(stringi::stri_split(columnName, fixed=';'))
+  species <- stringi::stri_sub(parsedName[7], 4)
+
+  if (as.logical(grepl('uncultured', species )) | species == '' | as.logical(grepl('marine', species )) | as.logical(grepl('unidentified', species))) {
+
+    species <- paste0('Genera ', stringi::stri_sub(parsedName[6], 4))
+  }
+  return(species)
+}
+
+colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]  <- as.character(sapply(colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)] , taxaNameParser))
+
+# Names of the CLR-transformed taxa columns
+taxa_cols <- colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]
+stopifnot(length(taxa_cols) == 34L)
+
+rm(sixteenSDataMatrix, sampleIDs, speciesIDs, nObservations, taxaNameParser)
+```
+
+### Load the immune marker data
+```{r}
+CytokinesDataFrame <- read_csv(here::here('data', 'ABPEP_Cytokine.csv'))
+CytokinesDataFrame <- subset(CytokinesDataFrame, select=-c(`CXCL8/IL-8 1:1`, `IL-6`, `IL1-beta`, `IL1-alpha`))
+
+ABPEP_Dataset <- merge(MetadataFrame, CytokinesDataFrame, by=c('DESI_ID', 'ABPEP_ID'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, sixteenSData_CLR, by='16SSequence_ID')
+
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-beta 1:50"] <- "IL1-beta"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL-6 1:50"] <- "IL-6"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "CXCL8/IL-8 1:50"] <- "CXCL8/IL-8"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-alpha 1:50"] <- "IL1-alpha"
+
+# Names of the 15 immune marker columns, in dataset column order
+immune_cols <- setdiff(colnames(CytokinesDataFrame), c('DESI_ID', 'ABPEP_ID'))
+immune_cols <- sub(' 1:50$', '', immune_cols)
+immune_cols <- colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) %in% immune_cols]
+stopifnot(length(immune_cols) == 15L)
+```
+
+### Load the DESI-MS negative ion mode dataset
+```{r}
+desiNegativeDataFrame <- read_csv(here::here('data', 'ABPEP_DESI-NEG.csv'))
+
+# Names of the m/z feature columns
+metabolite_cols <- setdiff(colnames(desiNegativeDataFrame), c('SpectrumID', 'DESI_ID', 'ABPEP_ID'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, desiNegativeDataFrame, by.x='ABPEP_ID', by.y='ABPEP_ID')
+
+stopifnot(all(metabolite_cols %in% colnames(ABPEP_Dataset)))
+
+rm(CytokinesDataFrame, CSTDataFrame, sixteenSData, sixteenSData_CLR, rho, desiNegativeDataFrame, MetadataFrame)
+```
+
+# Cross-validation engine
+```{r}
+suppressMessages(library(randomForest))
+
+# Stratified repeated k-fold CV Random Forest with fold-wise pre-processing.
+#   y: two-level factor (second level = positive class); X: numeric matrix (may contain NA)
+# Returns per-repeat AUCs, the out-of-fold probability averaged over repeats and the pooled ROC.
+cv_rf <- function(y, X, folds = 7, repeats = 15, seed = 20260917, ntree = 1000, workers = 10) {
+  stopifnot(is.factor(y), nlevels(y) == 2, nrow(X) == length(y))
+  positive <- levels(y)[2]; mtry <- max(1, floor(ncol(X) / 3))
+  one_repeat <- function(r) {
+    set.seed(seed + r)
+    foldId <- caret::createFolds(y, k = folds, list = FALSE)
+    oof <- rep(NA_real_, length(y))
+    for (k in seq_len(folds)) {
+      tr <- foldId != k; te <- !tr
+      Xtr <- X[tr, , drop = FALSE]; Xte <- X[te, , drop = FALSE]
+      # median imputation fitted on the training fold
+      med <- apply(Xtr, 2, median, na.rm = TRUE)
+      for (j in which(colSums(is.na(X)) > 0)) { Xtr[is.na(Xtr[, j]), j] <- med[j]; Xte[is.na(Xte[, j]), j] <- med[j] }
+      fit <- randomForest::randomForest(x = Xtr, y = y[tr], ntree = ntree, mtry = mtry)
+      oof[te] <- stats::predict(fit, Xte, type = 'prob')[, positive]
+    }
+    list(auc = as.numeric(pROC::auc(pROC::roc(y, oof, levels = levels(y), direction = '<', quiet = TRUE))), oof = oof)
+  }
+  reps <- BiocParallel::bplapply(seq_len(repeats), one_repeat, BPPARAM = BiocParallel::MulticoreParam(workers = min(workers, repeats)))
+  aucs <- sapply(reps, `[[`, 'auc'); oof <- rowMeans(sapply(reps, `[[`, 'oof'))
+  list(auc_mean = mean(aucs), auc_sd = sd(aucs), aucs = aucs, oof = oof, y = y, positive = positive,
+       roc = pROC::roc(y, oof, levels = levels(y), direction = '<', quiet = TRUE), n = length(y), p = ncol(X))
+}
+
+summarise_cv <- function(cv, label, feature_set, strategy) {
+  data.frame(Analysis = label, Features = feature_set, Strategy = strategy, n = cv$n, p_features = cv$p,
+             CV_AUC_mean = cv$auc_mean, CV_AUC_sd = cv$auc_sd, Pooled_OOF_AUC = as.numeric(pROC::auc(cv$roc)))
+}
+
+# Label-permutation null of the mean CV AUC (same engine, same folds); 5 CV repeats per permutation, instead of the
+# 15 used for the observed models, to keep the runtime tractable
+permutation_test <- function(cv_args, observed_auc, n_perm, repeats = 5, workers = 10) {
+  nullAUC <- unlist(BiocParallel::bplapply(seq_len(n_perm), function(i) {
+    args <- cv_args; set.seed(50000 + i); args$y <- sample(args$y); args$seed <- 50000 + i; args$repeats <- repeats; args$workers <- 1
+    do.call(cv_rf, args)$auc_mean
+  }, BPPARAM = BiocParallel::MulticoreParam(workers = workers, RNGseed = 4242)))
+  data.frame(Observed_CV_AUC = observed_auc, Null_mean_AUC = mean(nullAUC), Null_sd_AUC = sd(nullAUC),
+             Permutation_p = (sum(nullAUC >= observed_auc) + 1) / (length(nullAUC) + 1), n_perm = length(nullAUC))
+}
+```
+
+# Feature matrices and outcome definition
+```{r}
+X_metabolome <- log(as.matrix(ABPEP_Dataset[, metabolite_cols]) + 1)
+X_immune     <- log(as.matrix(ABPEP_Dataset[, immune_cols]) + 1)
+X_taxa       <- as.matrix(ABPEP_Dataset[, taxa_cols])          # already clr-transformed
+X_combined   <- cbind(X_metabolome, X_immune, X_taxa)
+featureSets  <- list(Metabolome = X_metabolome, Immune = X_immune, Microbiome = X_taxa, Combined = X_combined)
+cat('Missing immune-marker cells:', sum(is.na(X_immune)), 'of', length(X_immune), '| samples affected:', sum(!complete.cases(X_immune)), '\n')
+
+y_outcome <- factor(ABPEP_Dataset$OutcomeViablevsNonViable, levels = c('Viable', 'Adverse'))
+
+PBOS <- factor(ABPEP_Dataset$`Blood on swab (Y/N)`, levels = c('N', 'Y'))
+PBLAC_score <- as.numeric(sub('.*score (\\d).*', '\\1', ABPEP_Dataset$`Vaginal bleeding`))
+strata <- list(`All samples` = rep(TRUE, nrow(ABPEP_Dataset)),
+               `PBOS = No`   = ABPEP_Dataset$`Blood on swab (Y/N)` == 'N',
+               `PBLAC = 0`   = ABPEP_Dataset$`Vaginal bleeding (Y/N)` == 'N')
+for (s in names(strata)) cat(sprintf('%-12s n = %2d  (%s)\n', s, sum(strata[[s]]), paste(names(table(y_outcome[strata[[s]]])), table(y_outcome[strata[[s]]]), collapse = ', ')))
+```
+
+# Stratified models (all samples, PBOS = No, PBLAC = 0): Figure S13A and in-text AUCs
+```{r}
+models <- list(); rows <- list()
+for (s in names(strata)) {
+  idx <- strata[[s]]; folds <- if (sum(idx) < 40) 5 else 7
+  for (f in names(featureSets)) {
+    key <- paste(s, f, sep = ' | ')
+    models[[key]] <- cv_rf(y_outcome[idx], featureSets[[f]][idx, , drop = FALSE], folds = folds)
+    rows[[key]] <- summarise_cv(models[[key]], key, f, paste('Stratified:', s))
+  }
+}
+stratifiedSummary <- do.call(rbind, rows); rownames(stratifiedSummary) <- NULL
+write.csv(stratifiedSummary, here::here('results', 'OutcomeRF_BleedingIndependent_Summary.csv'), row.names = FALSE)
+print(stratifiedSummary[, c('Analysis', 'n', 'CV_AUC_mean', 'CV_AUC_sd', 'Pooled_OOF_AUC')], digits = 3)
+```
+
+# Added value of the omics out-of-fold score over bleeding alone (logistic regression): Figure S13B
+The out-of-fold RF probability of each all-sample model (averaged over the 15 repeats) is a summary of each omics block. 
+It is added to a logistic model of outcome on PBOS and PBLAC score; the likelihood-ratio
+test asks whether the omics score carries information beyond bleeding.
+```{r}
+bleedingFrame <- data.frame(y = y_outcome, PBOS = PBOS, PBLAC_score = PBLAC_score)
+base <- glm(y ~ PBOS + PBLAC_score, data = bleedingFrame, family = binomial)
+auc_glm <- function(m) as.numeric(pROC::auc(pROC::roc(bleedingFrame$y, fitted(m), levels = levels(y_outcome), direction = '<', quiet = TRUE)))
+incRows <- list(data.frame(Score = 'Bleeding only (PBOS + PBLAC score)', AUC_logistic = auc_glm(base), Delta_AUC = 0, LRT_p = NA_real_, OR_per_SD_score = NA_real_))
+for (f in names(featureSets)) {
+  bleedingFrame$score <- as.numeric(scale(models[[paste('All samples', f, sep = ' | ')]]$oof))
+  full <- glm(y ~ PBOS + PBLAC_score + score, data = bleedingFrame, family = binomial)
+  incRows[[length(incRows) + 1]] <- data.frame(Score = paste0('Bleeding + ', f, ' OOF score (All samples)'), AUC_logistic = auc_glm(full),
+                                               Delta_AUC = auc_glm(full) - auc_glm(base), LRT_p = anova(base, full, test = 'Chisq')$`Pr(>Chi)`[2],
+                                               OR_per_SD_score = exp(coef(full)['score']))
+}
+incrementalSummary <- do.call(rbind, incRows); rownames(incrementalSummary) <- NULL
+print(incrementalSummary, digits = 3)
+write.csv(incrementalSummary, here::here('results', 'OutcomeRF_BleedingIndependent_Incremental.csv'), row.names = FALSE)
+```
+
+# Permutation tests for the key models (run with params run_permutations = TRUE)
+Null distribution of the mean CV AUC from `n_perm` label permutations, using the same engine (5 CV repeats per
+permutation to keep runtime tractable). p = (number of permuted AUC >= observed + 1) / (n_perm + 1).
+```{r, eval = params$run_permutations}
+keyModels <- list(
+  `All samples | Metabolome` = list(args = list(y = y_outcome, X = X_metabolome, folds = 7), obs = models[['All samples | Metabolome']]$auc_mean),
+  `All samples | Immune`     = list(args = list(y = y_outcome, X = X_immune, folds = 7), obs = models[['All samples | Immune']]$auc_mean),
+  `All samples | Combined`   = list(args = list(y = y_outcome, X = X_combined, folds = 7), obs = models[['All samples | Combined']]$auc_mean),
+  `PBOS = No | Immune`       = list(args = list(y = y_outcome[strata[['PBOS = No']]], X = X_immune[strata[['PBOS = No']], ], folds = 7), obs = models[['PBOS = No | Immune']]$auc_mean),
+  `PBOS = No | Combined`     = list(args = list(y = y_outcome[strata[['PBOS = No']]], X = X_combined[strata[['PBOS = No']], ], folds = 7), obs = models[['PBOS = No | Combined']]$auc_mean))
+permResults <- do.call(rbind, lapply(names(keyModels), function(k) cbind(Analysis = k, permutation_test(keyModels[[k]]$args, keyModels[[k]]$obs, n_perm = params$n_perm))))
+write.csv(permResults, here::here('results', 'OutcomeRF_BleedingIndependent_Permutations.csv'), row.names = FALSE)
+print(permResults, digits = 3)
+```
+
+```{r}
+# Permutation results (from this run, or from a previous run when run_permutations = FALSE)
+read.csv(here::here('results', 'OutcomeRF_BleedingIndependent_Permutations.csv'), check.names = FALSE)
+```
+
+# Figure S13: outcome prediction independent of bleeding (manuscript figure)
+Built from the CSVs written above, so this chunk can be re-run on its own. Panel A: stratified classifiers.
+Panel B: logistic models of outcome on bleeding (PBOS + PBLAC score), alone and with each all-sample out-of-fold score.
+```{r}
+summaryFrame <- read.csv(here::here('results', 'OutcomeRF_BleedingIndependent_Summary.csv'), check.names = FALSE)
+incrementalFrame <- read.csv(here::here('results', 'OutcomeRF_BleedingIndependent_Incremental.csv'), check.names = FALSE)
+
+strataLabels <- c('Stratified: All samples' = 'All samples', 'Stratified: PBOS = No' = 'PBOS = No', 'Stratified: PBLAC = 0' = 'PBLAC = 0')
+panelA <- subset(summaryFrame, Strategy %in% names(strataLabels))
+panelA$Stratum <- strataLabels[panelA$Strategy]
+stratumN <- tapply(panelA$n, panelA$Stratum, unique)
+panelA$Stratum <- factor(panelA$Stratum, levels = strataLabels, labels = paste0(strataLabels, ' (n = ', stratumN[strataLabels], ')'))
+panelA$Features <- factor(panelA$Features, levels = c('Metabolome', 'Immune', 'Microbiome', 'Combined'),
+                          labels = c('Metabolome', 'Immune\nmarkers', '16S taxa', 'Combined'))
+
+figS13A <- ggplot(panelA, aes(x = Features, y = CV_AUC_mean, colour = Stratum, shape = Stratum)) +
+  geom_hline(yintercept = 0.5, linetype = 'dashed', colour = 'grey50') +
+  geom_pointrange(aes(ymin = CV_AUC_mean - CV_AUC_sd, ymax = CV_AUC_mean + CV_AUC_sd), position = position_dodge(width = 0.5), size = 0.8) +
+  scale_y_continuous(limits = c(0, 1)) + scale_shape_manual(values = c(16, 17, 15)) +
+  theme_light() + xlab('Feature set') + ylab('Cross-validated AUC (mean ± SD)') +
+  guides(colour = guide_legend(nrow = 1), shape = guide_legend(nrow = 1)) +
+  theme(legend.position = 'bottom', legend.title = element_blank(), legend.text = element_text(size = 13),
+        axis.text.x = element_text(size = 14), axis.text.y = element_text(size = 14),
+        axis.title.x = element_text(size = 16), axis.title.y = element_text(size = 16))
+
+panelB <- subset(incrementalFrame, Score == 'Bleeding only (PBOS + PBLAC score)' | grepl('(All samples)', Score, fixed = TRUE))
+panelB$Model <- ifelse(panelB$Score == 'Bleeding only (PBOS + PBLAC score)', 'Bleeding only',
+                       sub('Bleeding \\+ (.*) OOF score \\(All samples\\)', '+ \\1 score', panelB$Score))
+panelB$Model <- sub('Immune', 'immune marker', sub('Microbiome', '16S taxa', sub('Metabolome', 'metabolome', sub('Combined', 'combined', panelB$Model))))
+panelB$Model <- factor(panelB$Model, levels = rev(panelB$Model))
+panelB$Label <- ifelse(is.na(panelB$LRT_p), sprintf('AUC = %.2f', panelB$AUC_logistic),
+                       sprintf('ΔAUC = %+.3f, LRT p = %.2f', panelB$Delta_AUC, panelB$LRT_p))
+
+figS13B <- ggplot(panelB, aes(x = AUC_logistic, y = Model)) +
+  geom_vline(xintercept = panelB$AUC_logistic[panelB$Model == 'Bleeding only'], linetype = 'dashed', colour = 'grey50') +
+  geom_point(size = 3.5, colour = 'steelblue') +
+  geom_text(aes(label = Label), hjust = 1.1, size = 4.5, colour = 'grey20') +
+  scale_x_continuous(limits = c(0.5, 1)) +
+  theme_light() + xlab('AUC of logistic model for outcome') + ylab(NULL) +
+  theme(axis.text.x = element_text(size = 14), axis.text.y = element_text(size = 14), axis.title.x = element_text(size = 16))
+
+figureS13 <- (figS13A | figS13B) + plot_layout(widths = c(1.1, 1)) + plot_annotation(tag_levels = 'A') & theme(plot.tag = element_text(size = 20))
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S13_OutcomeIndependentOfBleeding.png'), figureS13, dpi = 300, width = 15, height = 6)
+figureS13
+```

@@ -1,0 +1,849 @@
+---
+title: "ABPEP - Metabolome regression models (Figure 5, Figure 6, Figure S12, metabolite PERMANOVA)"
+output: html_notebook
+---
+Produces:
+
+* Metabolite PCA (5 components) and PERMANOVA tables (in-text results)
+* Metabolite ~ outcome regression CSV (in-text: no markers after BH-FDR)
+* Figure 5A/5B and Figure S12 (metabolite forest plots)
+* Figure 6 (immune marker <-> metabolite heatmap, adjusted for blood on swab; the unadjusted heatmap is saved to `results/Figures/Metabolomics/` for comparison)
+* PCA score plots saved as RDS for Figure 4A/B in `05_Metabolome_RF.Rmd`
+
+```{r, setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+dir.create(here::here('results', 'Figures', 'Manuscript'), recursive = TRUE, showWarnings = FALSE)
+```
+
+# Load required packages
+```{r}
+suppressPackageStartupMessages(library(here))  # silences the "here() starts at <local path>" message
+library(readr)
+library(readxl)
+library(ggplot2)
+library(dplyr)
+library(BiocParallel)
+library(propr)
+library(scales)
+library(patchwork)
+library(vegan)
+library(gt)
+library(pcaMethods)
+library(ComplexHeatmap)
+library(circlize)
+
+multicoreParam <- MulticoreParam()
+```
+
+# Load the clinical and demographic variables
+```{r}
+MetadataFrame <- read_csv(here::here('data', 'ABPEP_Metadata.csv'))
+
+# Relevel factors for plots
+MetadataFrame$Outcome <- factor(MetadataFrame$Outcome, levels=c('Viable IUP', 'Non-viable IUP', 'Failing PUL', 'Persisting PUL', 'Ectopic pregnancy'))
+MetadataFrame$`Vaginal bleeding`  <- factor(MetadataFrame$`Vaginal bleeding`, levels = c('No bleeding (score 0)', 
+                                    'Minimal bleeding (score 1)', 'Moderate bleeding (score 2)', 'Soaked sanitary towel (score 3)', 'Clots or flooding (score 4)'))
+MetadataFrame$`Vaginal bleeding (Y/N)` <- MetadataFrame$`Vaginal bleeding`
+levels(MetadataFrame$`Vaginal bleeding (Y/N)`) <- c('N', 'Y', 'Y', 'Y', 'Y')
+
+MetadataFrame$`Blood on swab (0/+/++/+++)`  <- factor(MetadataFrame$`Blood on swab (0/+/++/+++)`, levels = c('0', '+', '++', '+++'))
+MetadataFrame$`Blood on swab (Y/N)` <- MetadataFrame$`Blood on swab (0/+/++/+++)`
+levels(MetadataFrame$`Blood on swab (Y/N)`) <- c('N', 'Y', 'Y', 'Y')
+
+MetadataFrame$OutcomeViablevsNonViable <- as.character(MetadataFrame$Outcome)
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable == 'Viable IUP'] <- 'Viable'
+MetadataFrame$OutcomeViablevsNonViable[MetadataFrame$OutcomeViablevsNonViable != 'Viable'] <- 'Adverse'
+MetadataFrame$OutcomeViablevsNonViable <- factor(MetadataFrame$OutcomeViablevsNonViable, levels=c('Viable', 'Adverse'))
+```
+
+# Load the 16S Sequencing Community State Type Assignments
+```{r}
+# read the CST assignments from the VALENCIA algorithm
+CSTDataFrame <- read_csv(here::here('data', 'ABPEP_VALENCIACST_Assignments.csv'))
+# merge with the clinical data
+MetadataFrame <- merge(MetadataFrame, CSTDataFrame, by='16SSequence_ID')
+```
+
+# Load the 16S data counts and perform CLR transform
+```{r}
+sixteenSData  <- read_tsv(here::here('data', 'ABPEP_Species.tsv'), skip = 1)
+
+sixteenSDataMatrix <- sixteenSData[, 2:dim(sixteenSData)[2]]
+
+sampleIDs <- colnames(sixteenSDataMatrix)
+sampleIDs = as.numeric((sapply(sampleIDs, FUN=function(x){strsplit(x, '-')[[1]][2]})))
+
+speciesIDs <- sixteenSData[, 1]
+sixteenSDataMatrix <- t(sixteenSDataMatrix)
+colnames(sixteenSDataMatrix) <- speciesIDs$`#OTU ID`
+sixteenSData <- bind_cols(`16SSequence_ID`=sampleIDs, sixteenSDataMatrix)
+
+# Estimate prevalence of taxa in dataset 
+# Taxa observed in < 15% of samples are removed before any downstream analysis.
+nObservations <- colSums(sixteenSData[, 2:dim(sixteenSData)[2]] > 0)
+taxaPrevalence <- nObservations/dim(sixteenSData)[1]
+
+prevalenceThreshold <- 0.15
+taxaExcluded <- names(taxaPrevalence[taxaPrevalence < prevalenceThreshold])
+
+sixteenSData <- sixteenSData[, !(colnames(sixteenSData) %in% taxaExcluded)]
+
+# CLR transform is performed using the propr package (on all taxa; low-prevalence
+# columns are dropped afterwards)
+rho <- propr(sixteenSDataMatrix, metric = "rho", ivar="clr")
+sixteenSData_CLR <- bind_cols(`16SSequence_ID`=sampleIDs, rho@logratio)
+colnames(sixteenSData_CLR) <- c('16SSequence_ID', speciesIDs$`#OTU ID`)
+rownames(sixteenSData_CLR) <- NULL
+
+sixteenSData_CLR <- sixteenSData_CLR[, !(colnames(sixteenSData_CLR) %in% taxaExcluded)]
+
+# Clean the name of the taxa
+taxaNameParser <- function(columnName) {
+  parsedName <- unlist(stringi::stri_split(columnName, fixed=';'))
+  species <- stringi::stri_sub(parsedName[7], 4)
+  
+  if (as.logical(grepl('uncultured', species )) | species == '' | as.logical(grepl('marine', species )) | as.logical(grepl('unidentified', species))) {
+    
+    species <- paste0('Genera ', stringi::stri_sub(parsedName[6], 4))
+  }
+  return(species)
+}
+
+colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)]  <- as.character(sapply(colnames(sixteenSData_CLR)[2:ncol(sixteenSData_CLR)] , taxaNameParser))
+
+# Names of the CLR-transformed taxa columns (name-based selection)
+taxa_cols <- setdiff(colnames(sixteenSData_CLR), '16SSequence_ID')
+
+rm(sixteenSDataMatrix, sampleIDs, speciesIDs, nObservations)
+```
+
+# Merge the cytokine information
+```{r}
+CytokinesDataFrame <- read_csv(here::here('data', 'ABPEP_Cytokine.csv'))
+# Keep the 1:50 dilution measurements for IL-6, IL1-beta, IL1-alpha and CXCL8/IL-8
+CytokinesDataFrame <- subset(CytokinesDataFrame, select=-c(`CXCL8/IL-8 1:1`, `IL-6`, `IL1-beta`, `IL1-alpha`))
+
+ABPEP_Dataset <- merge(MetadataFrame, CytokinesDataFrame, by=c('DESI_ID', 'ABPEP_ID'))
+ABPEP_Dataset <- merge(ABPEP_Dataset, sixteenSData_CLR, by='16SSequence_ID')
+
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-beta 1:50"] <- "IL1-beta"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL-6 1:50"] <- "IL-6"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "CXCL8/IL-8 1:50"] <- "CXCL8/IL-8"
+colnames(ABPEP_Dataset)[colnames(ABPEP_Dataset) == "IL1-alpha 1:50"] <- "IL1-alpha"
+
+# Names of the 15 immune marker columns (name-based selection)
+immune_cols <- setdiff(colnames(CytokinesDataFrame), c('DESI_ID', 'ABPEP_ID'))
+immune_cols <- sub(' 1:50$', '', immune_cols)
+stopifnot(length(immune_cols) == 15, all(immune_cols %in% colnames(ABPEP_Dataset)))
+```
+
+# Merge the DESI-MS negative ion mode dataset
+```{r}
+desiNegativeDataFrame <- read_csv(here::here('data', 'ABPEP_DESI-NEG.csv'))
+
+ABPEP_Dataset <- merge(ABPEP_Dataset, desiNegativeDataFrame, by.x='ABPEP_ID', by.y='ABPEP_ID')
+
+# Names of the metabolite (m/z) columns (name-based selection)
+metabolite_cols <- setdiff(colnames(desiNegativeDataFrame), c('SpectrumID', 'DESI_ID', 'ABPEP_ID'))
+stopifnot(all(metabolite_cols %in% colnames(ABPEP_Dataset)))
+
+rm(CytokinesDataFrame, CSTDataFrame, sixteenSData, sixteenSData_CLR, rho, desiNegativeDataFrame, MetadataFrame)
+
+# Lactobacillus-dominant (CST I, II, III, V) vs Lactobacillus-depleted (CST IV)
+# Prepended as the first column
+LDominant_CST <- rep('L. Dominant', dim(ABPEP_Dataset)[1])
+LDominant_CST[ABPEP_Dataset$CST == 'IV'] <- 'L. Depleted'
+ABPEP_Dataset <- cbind(LDominant_CST=LDominant_CST, ABPEP_Dataset)
+
+# Column indices used by the regression helper functions, derived from names.
+cytokineColumnIdx <- which(colnames(ABPEP_Dataset) %in% immune_cols)
+metaboliteColumnIdx <- which(colnames(ABPEP_Dataset) %in% metabolite_cols)
+stopifnot(length(cytokineColumnIdx) == 15, length(metaboliteColumnIdx) == length(metabolite_cols))
+
+# Read Metabolite identification sheet
+metID <- read_excel(here::here('data', 'MetID.xlsx'), sheet=3)
+```
+
+# PCA analysis of metabolic profiles (5 components; in-text variance explained)
+```{r}
+metaboliteMatrix <- ABPEP_Dataset[, metabolite_cols]
+
+metaboliteMatrix <- log(metaboliteMatrix + 1)
+
+pcaModel <- pcaMethods::pca(metaboliteMatrix, nPcs = 5, scale = 'uv')
+PCADataFrame <- cbind(ABPEP_Dataset, pcaModel@scores)
+
+PCALoadings <- data.frame(pcaModel@loadings)
+
+# Cumulative variance explained by the 5 components (reported in Results)
+print(pcaModel@R2)
+print(sum(pcaModel@R2))
+```
+
+# Figure 4A/4B: PCA score plots coloured by CST and by blood on swab
+```{r}
+defaultColors <- hue_pal()(2)
+
+CSTColors <- c('I'='forestgreen', 'II'='steelblue3', 'III'='darkorange3', 'IV'='firebrick3', 'V'='turquoise4')
+
+scorePlot_CST <- ggplot(PCADataFrame) + geom_point(data=PCADataFrame, aes(x=PC1, y=PC2, col=`CST`), size=3) + theme_light() + xlab(paste0('PC1: ', format(pcaModel@R2[1]*100, digits=4), ' %')) +  ylab(paste0('PC2: ', format(pcaModel@R2[2]*100, digits=4), ' %')) + scale_colour_manual(values = CSTColors)  + guides(color=guide_legend(title="CST")) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+
+scorePlot_SwabBlood <- ggplot(PCADataFrame) + geom_point(data=PCADataFrame, aes(x=PC1, y=PC2, col=`Blood on swab (Y/N)`), size=3) + theme_light() + xlab(paste0('PC1: ', format(pcaModel@R2[1]*100, digits=4), ' %')) +  ylab(paste0('PC2: ', format(pcaModel@R2[2]*100, digits=4), ' %'))  +  scale_color_manual(values = c('Y'=defaultColors[1], 'N'=defaultColors[2]), labels=c('N'='No', 'Y'='Yes')) + guides(color=guide_legend(title='Presence of blood on swab')) + theme(axis.text.x = element_text(size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16), legend.text = element_text(size=14), legend.title=element_text(size=16))
+
+# The two score plots are assembled into Figure 4 (with the RF ROC curves) in
+# 05_Metabolome_RF.Rmd; save them so that notebook can reuse them.
+saveRDS(list(scorePlot_CST=scorePlot_CST, scorePlot_SwabBlood=scorePlot_SwabBlood, pcaModel=pcaModel),
+        here::here('results', 'Metabolites_PCA_ScorePlots.rds'))
+```
+
+# PERMANOVA models on the 5 PCA components (in-text: CST R2, PBOS R2, PBLAC n.s.)
+```{r}
+# Models for the first 5 PCA components 
+set.seed(223905806)
+permanova_model <- adonis2(cbind(PCADataFrame$PC1, PCADataFrame$PC2, PCADataFrame$PC3, PCADataFrame$PC4, PCADataFrame$PC5) ~ OutcomeViablevsNonViable + CST, data = PCADataFrame, method='euclidean', permutations=5000,  parallel=6, by='margin')
+set.seed(68490637)
+permanova_model_PBLAC <- adonis2(cbind(PCADataFrame$PC1, PCADataFrame$PC2, PCADataFrame$PC3, PCADataFrame$PC4, PCADataFrame$PC5) ~ OutcomeViablevsNonViable + CST + `Vaginal bleeding (Y/N)`  , data = PCADataFrame, method='euclidean', permutations=5000,
+                           parallel=6, by='margin')
+set.seed(01842975)
+permanova_model_bloodOnSwab <- adonis2(cbind(PCADataFrame$PC1, PCADataFrame$PC2, PCADataFrame$PC3, PCADataFrame$PC4, PCADataFrame$PC5) ~ OutcomeViablevsNonViable + CST +  `Blood on swab (Y/N)`  , data = PCADataFrame, method='euclidean', permutations=5000, parallel=6, by='margin')
+
+results_table <-
+  permanova_model %>%
+  gt(rownames_to_stub = TRUE) %>%
+  fmt_number(
+    columns = c(4,5,6),
+    decimals = 3,
+    suffixing = F
+  ) %>%
+  fmt_missing(columns = c(5,6), 
+              missing_text = '')
+gtsave(results_table, here::here('results', 'LinearModels', 'Metabolites_PCA_PERMANOVA.html'))
+
+
+results_table <-
+  permanova_model_PBLAC %>%
+  gt(rownames_to_stub = TRUE) %>%
+  fmt_number(
+    columns = c(4,5,6),
+    decimals = 3,
+    suffixing = F
+  ) %>%
+  fmt_missing(columns = c(5,6), 
+              missing_text = '')
+gtsave(results_table, here::here('results', 'LinearModels', 'Metabolites_PCA_PERMANOVA_PBLAC.html'))
+
+results_table <-
+  permanova_model_bloodOnSwab %>%
+  gt(rownames_to_stub = TRUE) %>%
+  fmt_number(
+    columns = c(4,5,6),
+    decimals = 3,
+    suffixing = F
+  ) %>%
+  fmt_missing(columns = c(5,6), 
+              missing_text = '')
+gtsave(results_table, here::here('results', 'LinearModels', 'Metabolites_PCA_PERMANOVA_SwabBlood.html'))
+
+permanova_model
+permanova_model_PBLAC
+permanova_model_bloodOnSwab
+```
+
+# Metabolites ~ outcome (viable vs adverse): in-text "no significant markers after BH-FDR"
+```{r}
+# Define a linear regression model to perform ANOVA of metabolite ~ outcome
+lmModelsOutcomeMetabolites <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ OutcomeViablevsNonViable, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(Metabolite=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+multipleRegression_MetaboliteOutcome <- bplapply(metaboliteColumnIdx, FUN = lmModelsOutcomeMetabolites, dataSet=ABPEP_Dataset)
+multipleRegression_MetaboliteOutcome <- as.data.frame(do.call(rbind, multipleRegression_MetaboliteOutcome))
+multipleRegression_MetaboliteOutcome$`BH q-value` <- p.adjust(as.numeric(multipleRegression_MetaboliteOutcome$`p-value`), method='BH')
+
+write.csv(multipleRegression_MetaboliteOutcome, here::here('results', 'LinearModels', 'MultipleRegression_MetaboliteOutcome.csv'))
+
+sum(multipleRegression_MetaboliteOutcome$`BH q-value` < 0.05)
+```
+
+# Figure S12A: metabolites ~ PBLAC bleeding score (>= 1 vs 0)
+```{r, warning=FALSE}
+# Define a linear regression model to perform ANOVA of metabolites ~ blood
+lmModelsMetabolite_PBLAC  <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ `Vaginal bleeding (Y/N)`, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(Metabolite=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+multipleRegression_Metabolite_PBLAC <- bplapply(metaboliteColumnIdx, FUN = lmModelsMetabolite_PBLAC, dataSet=ABPEP_Dataset)
+multipleRegression_Metabolite_PBLAC  <- as.data.frame(do.call(rbind, multipleRegression_Metabolite_PBLAC))
+multipleRegression_Metabolite_PBLAC$`BH q-value` <- p.adjust(as.numeric(multipleRegression_Metabolite_PBLAC$`p-value`), method='BH')
+
+write.csv(multipleRegression_Metabolite_PBLAC, here::here('results', 'LinearModels', 'multipleRegression_Metabolite_PBLACBleeding.csv'))
+```
+
+## Figure S12A forest plot
+```{r}
+lmModelsMetabolite_PBLACModels <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~ `Vaginal bleeding (Y/N)`, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(Metabolite=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+
+lmModels_PBLACBleeding <- bplapply(metaboliteColumnIdx, FUN = lmModelsMetabolite_PBLACModels, dataSet=ABPEP_Dataset)
+lmModels_PBLACBleeding <- as.data.frame(do.call(rbind, lmModels_PBLACBleeding))
+lmModels_PBLACBleeding[, 2:ncol(lmModels_PBLACBleeding)] <- apply(lmModels_PBLACBleeding[, 2:ncol(lmModels_PBLACBleeding)], 2, as.numeric)
+lmModels_PBLACBleeding$Label <-  as.character(sapply(lmModels_PBLACBleeding$Metabolite, FUN=function(x) {format(as.numeric(x), nsmall=2)}))
+lmModels_PBLACBleeding <- merge(lmModels_PBLACBleeding, multipleRegression_Metabolite_PBLAC[, c("Metabolite", "BH q-value")], by='Metabolite')
+
+# Apply the annotations from metabolite ID
+# NOTE: features are matched to the MetID sheet with a 10 ppm tolerance.
+for (metabolite in 1:nrow(metID)) {
+  
+  matchMz <- which.min(abs(as.numeric(lmModels_PBLACBleeding$Metabolite) - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPppm <- 1e6*(abs(as.numeric(lmModels_PBLACBleeding$Metabolite[matchMz]) - as.numeric(metID[metabolite, 'Observed mass'])) / as.numeric(lmModels_PBLACBleeding$Metabolite[matchMz]))
+  if (errorPppm < 10) {
+    lmModels_PBLACBleeding$Label[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+
+
+lmModels_PBLACBleeding$EstimateLabel <- sprintf("%.*f", 2, lmModels_PBLACBleeding$Estimate)
+lmModels_PBLACBleeding[lmModels_PBLACBleeding$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_PBLACBleeding[lmModels_PBLACBleeding$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+orderEstimate <- order(lmModels_PBLACBleeding$Estimate, decreasing = T)
+orderEstimate <- c(orderEstimate[1:15], orderEstimate[(length(orderEstimate) -15):length(orderEstimate)])
+
+forestPlot_PBLACBleeding <- ggplot(lmModels_PBLACBleeding[orderEstimate, ], aes(x=Label, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_PBLACBleeding[orderEstimate, ]$Label)) + xlab('Metabolite') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue')    + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+```
+
+# Figure 5B / Figure S12B: metabolites ~ blood observed on swab (PBOS)
+```{r}
+# Define a linear regression model to perform ANOVA of metabolites ~ blood
+lmModelsMetabolite_BloodSwab  <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+
+  linearModel <- lm(log(get(currYVar) + 1) ~ `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(Metabolite=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+multipleRegression_Metabolite_BloodSwab <- bplapply(metaboliteColumnIdx, FUN = lmModelsMetabolite_BloodSwab, dataSet=ABPEP_Dataset)
+multipleRegression_Metabolite_BloodSwab <- as.data.frame(do.call(rbind, multipleRegression_Metabolite_BloodSwab))
+multipleRegression_Metabolite_BloodSwab$`BH q-value` <- p.adjust(as.numeric(multipleRegression_Metabolite_BloodSwab$`p-value`), method='BH')
+
+write.csv(multipleRegression_Metabolite_BloodSwab, here::here('results', 'LinearModels', 'MultipleRegression_Metabolite_SwabBlood.csv'))
+```
+
+## Figure 5B forest plot and Figure S12 panel
+```{r}
+lmModelsMetabolite_BloodSwabModels <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~ `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(Metabolite=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+
+lmModels_BloodSwab <- bplapply(metaboliteColumnIdx, FUN = lmModelsMetabolite_BloodSwabModels, dataSet=ABPEP_Dataset)
+lmModels_BloodSwab <- as.data.frame(do.call(rbind, lmModels_BloodSwab))
+lmModels_BloodSwab[, 2:ncol(lmModels_BloodSwab)] <- apply(lmModels_BloodSwab[, 2:ncol(lmModels_BloodSwab)], 2, as.numeric)
+lmModels_BloodSwab$Label <-  as.character(sapply(lmModels_BloodSwab$Metabolite, FUN=function(x) {format(as.numeric(x), nsmall=2)}))
+lmModels_BloodSwab <- merge(lmModels_BloodSwab, multipleRegression_Metabolite_BloodSwab[, c("Metabolite", "BH q-value")], by='Metabolite')
+
+# Apply the annotations from metabolite ID (10 ppm tolerance)
+for (metabolite in 1:nrow(metID)) {
+  
+  matchMz <- which.min(abs(as.numeric(lmModels_BloodSwab$Metabolite) - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPppm <- 1e6*(abs(as.numeric(lmModels_BloodSwab$Metabolite[matchMz]) - as.numeric(metID[metabolite, 'Observed mass'])) / as.numeric(lmModels_BloodSwab$Metabolite[matchMz]))
+  if (errorPppm < 10) {
+    lmModels_BloodSwab$Label[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+
+
+lmModels_BloodSwab$EstimateLabel <- sprintf("%.*f", 2, lmModels_BloodSwab$Estimate)
+lmModels_BloodSwab[lmModels_BloodSwab$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_BloodSwab[lmModels_BloodSwab$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+orderEstimate <- order(lmModels_BloodSwab$Estimate, decreasing = T)
+orderEstimate <- c(orderEstimate[1:15], orderEstimate[(length(orderEstimate) -15):length(orderEstimate)])
+
+forestPlot_BloodSwabBleeding <- ggplot(lmModels_BloodSwab[orderEstimate, ], aes(x=Label, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_BloodSwab[orderEstimate, ]$Label)) + xlab('Metabolite') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue')   + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+
+# Bleeding panel (PBLAC | PBOS)
+bleedingForestPlot_Panel <- (forestPlot_PBLACBleeding | forestPlot_BloodSwabBleeding )
+
+ggsave(here::here('results', 'Figures', 'Metabolomics', 'Metabolites_BleedingPanel.png'), bleedingForestPlot_Panel, dpi=300, height=12, width=14)
+ggsave(here::here('results', 'Figures', 'Metabolomics', 'Metabolites_BleedingPanel.eps'), bleedingForestPlot_Panel, dpi=300, height=12, width=14)
+ggsave(here::here('results', 'Figures', 'Metabolomics', 'Metabolites_BleedingPanel.svg'), bleedingForestPlot_Panel, dpi=300, height=12, width=14)
+
+# Figure S12 (same two plots, tagged A/B)
+metabolitePanel_Sfig_2  <- forestPlot_PBLACBleeding +  forestPlot_BloodSwabBleeding
+metabolitePanel_Sfig_2 <- metabolitePanel_Sfig_2  + plot_layout(ncol = 2) + plot_annotation(tag_levels = 'A')   & theme(plot.tag = element_text(size = 20))
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_S12_MetabolitesBleeding.png'), metabolitePanel_Sfig_2, dpi=300,  height=16, width=18)
+```
+
+# Figure 5A: metabolites ~ Lactobacillus-dominant vs Lactobacillus-depleted
+```{r}
+# Define a linear regression model to perform ANOVA of metabolites ~ LDOM/LDEPL
+lmModels_LDom <- function(dataSet, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~ LDominant_CST, data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  AnovaResults <- car::Anova(linearModel)
+  ModelResults <- c(Metabolite=currYVar, `r2`=Modelsummary$r.squared, `p-value` = AnovaResults$`Pr(>F)`[1])
+  return(ModelResults)
+}
+
+multipleRegression_Metabolite_LDom <- bplapply(metaboliteColumnIdx, FUN = lmModels_LDom, dataSet=ABPEP_Dataset)
+multipleRegression_Metabolite_LDom <- as.data.frame(do.call(rbind, multipleRegression_Metabolite_LDom))
+multipleRegression_Metabolite_LDom$`BH q-value` <- p.adjust(as.numeric(multipleRegression_Metabolite_LDom$`p-value`), method='BH')
+
+write.csv(multipleRegression_Metabolite_LDom, here::here('results', "MultipleRegression_Metabolites_LDominant.csv"))
+```
+
+## Figure 5A forest plot
+```{r}
+lmModelsMetabolite_LDomVsLDepl <- function(dataSet, yIdx, sd.multiplier=2) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  linearModel <- lm(log(get(currYVar) + 1) ~ LDominant_CST, data=dataSet, na.action=na.exclude) 
+  modelSummary <- summary(linearModel)
+  modelCoefs <- coefficients(modelSummary)
+  
+  return(c(Metabolite=currYVar, Estimate = modelCoefs[2, 1],
+           CI.low = modelCoefs[2, 1] - modelCoefs[2, 2]*sd.multiplier,
+           CI.high= modelCoefs[2, 1] + modelCoefs[2, 2]*sd.multiplier))
+}
+
+lmModels_LDomVsLDepl <- bplapply(metaboliteColumnIdx, FUN = lmModelsMetabolite_LDomVsLDepl, dataSet=ABPEP_Dataset)
+lmModels_LDomVsLDepl <- as.data.frame(do.call(rbind, lmModels_LDomVsLDepl))
+lmModels_LDomVsLDepl[, 2:ncol(lmModels_LDomVsLDepl)] <- apply(lmModels_LDomVsLDepl[, 2:ncol(lmModels_LDomVsLDepl)], 2, as.numeric)
+lmModels_LDomVsLDepl$Label <-  as.character(sapply(lmModels_LDomVsLDepl$Metabolite, FUN=function(x) {format(as.numeric(x), nsmall=2)}))
+lmModels_LDomVsLDepl <- merge(lmModels_LDomVsLDepl, multipleRegression_Metabolite_LDom[, c("Metabolite", "BH q-value")], by='Metabolite')
+
+# Apply the annotations from metabolite ID (10 ppm tolerance)
+for (metabolite in 1:nrow(metID)) {
+  
+  matchMz <- which.min(abs(as.numeric(lmModels_LDomVsLDepl$Metabolite) - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPppm <- 1e6*(abs(as.numeric(lmModels_LDomVsLDepl$Metabolite[matchMz]) - as.numeric(metID[metabolite, 'Observed mass'])) / as.numeric(lmModels_LDomVsLDepl$Metabolite[matchMz]))
+  if (errorPppm < 10) {
+    lmModels_LDomVsLDepl$Label[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+
+lmModels_LDomVsLDepl$EstimateLabel <- sprintf("%.*f", 2, lmModels_LDomVsLDepl$Estimate)
+lmModels_LDomVsLDepl[lmModels_LDomVsLDepl$`BH q-value` < 0.05, 'EstimateLabel'] <- paste0(lmModels_LDomVsLDepl[lmModels_LDomVsLDepl$`BH q-value` < 0.05, 'EstimateLabel'], ' ', '*')
+orderEstimate <- order(lmModels_LDomVsLDepl$Estimate, decreasing = T)
+orderEstimate <- c(orderEstimate[1:15], orderEstimate[(length(orderEstimate) -15):length(orderEstimate)])
+
+forestPlot_LDomVsLDepl <- ggplot(lmModels_LDomVsLDepl[orderEstimate, ], aes(x=Label, y=Estimate)) + geom_pointrange(aes(ymin = CI.low, ymax = CI.high), col='steelblue') + coord_flip() + theme_light() + geom_hline(yintercept=0, col='firebrick3', alpha=0.7, linetype='dashed')  + scale_x_discrete(limits=rev(lmModels_LDomVsLDepl[orderEstimate, ]$Label)) + xlab('Metabolite') +  geom_text(aes_string(label = "EstimateLabel"), 
+            position = position_dodge(0.3),  vjust = 0.3 * -1.5, hjust = -.1, 
+            show.legend = FALSE, size = 4, col='steelblue') + 
+  theme(legend.title = element_text(size=16),  
+        plot.subtitle = element_text(size = 16), 
+        axis.text.x = element_text(angle=0, hjust=0.5, size = 14), axis.text.y= element_text(size=14), 
+        axis.title.x=element_text(size=16), axis.title.y=element_text(size=16))
+```
+
+# Figure 5 panel (A: LDOM vs LDEPL, B: blood on swab)
+```{r}
+metabolitePanel_fig5 <-  forestPlot_LDomVsLDepl +  forestPlot_BloodSwabBleeding + plot_annotation(tag_levels = 'A')   & theme(plot.tag = element_text(size = 20))
+
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_5_MetabolitesLDomBlood.png'), metabolitePanel_fig5, dpi=300, height=16, width=18)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_5_MetabolitesLDomBlood.svg'), metabolitePanel_fig5, dpi=300, height=16, width=18)
+ggsave(here::here('results', 'Figures', 'Manuscript', 'Figure_5_MetabolitesLDomBlood.eps'), metabolitePanel_fig5, dpi=300, height=16, width=18)
+```
+
+# Unadjusted immune marker <-> metabolite linear models (comparison for Figure 6)
+```{r}
+# Define a linear regression model to perform lm models of log(cytokine) ~ log(metabolite)
+lmModelsContinuous <- function(dataSet, xIdx, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  currXVar <- colnames(dataSet)[xIdx]
+  
+  linearModel <- lm(log(get(currYVar) + 1) ~ log(get(currXVar) + 1), data=dataSet, na.action=na.exclude) 
+  
+  Modelsummary <- summary(linearModel)
+  ModelResults <- c(Metabolites=currXVar, Cytokine=currYVar, `r2`=Modelsummary$r.squared, `t-statistic` = Modelsummary$coefficients[2, 3], `p-value` = Modelsummary$coefficients[2, 4])
+  return(ModelResults)
+}
+
+msColumnIdx <- metaboliteColumnIdx
+
+resultsDataFrame_tstats <- c()
+resultsDataFrame_r2 <- c()
+resultsDataFrame_pval <- c()
+resultsDataFrame_qval <- c()
+
+# BH-FDR correction is applied separately for each immune mediator
+for (cytokineIdx in cytokineColumnIdx) {
+  
+    multicoreParam <- MulticoreParam()
+    multipleRegression <- bplapply(msColumnIdx, FUN = lmModelsContinuous, dataSet=ABPEP_Dataset, yIdx=cytokineIdx)
+    multipleRegression <- as.data.frame(do.call(rbind, multipleRegression))
+    multipleRegression$`BH q-value` <- p.adjust(as.numeric(multipleRegression$`p-value`), method='BH')
+
+    resultsDataFrame_tstats <- cbind(resultsDataFrame_tstats, multipleRegression$`t-statistic`)
+    resultsDataFrame_r2 <- cbind(resultsDataFrame_r2, multipleRegression$`r2`)
+    resultsDataFrame_pval <- cbind(resultsDataFrame_pval, multipleRegression$`p-value`)
+    resultsDataFrame_qval <- cbind(resultsDataFrame_qval, multipleRegression$`BH q-value`)
+    
+  }
+  colnames(resultsDataFrame_r2) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+  colnames(resultsDataFrame_tstats) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+  colnames(resultsDataFrame_pval) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+  colnames(resultsDataFrame_qval) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+
+  resultsDataFrame_r2 <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_r2)
+  resultsDataFrame_tstats <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_tstats)
+  resultsDataFrame_pval <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_pval)
+  resultsDataFrame_qval <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_qval)
+  
+  write.csv(resultsDataFrame_r2, here::here('results', 'LinearModels', 'Cytokine_Metabolites_r2.csv'))
+  write.csv(resultsDataFrame_tstats, here::here('results', 'LinearModels', 'Cytokine_Metabolites_tstats.csv'))
+  write.csv(resultsDataFrame_pval, here::here('results', 'LinearModels', 'Cytokine_Metabolites_pval.csv'))
+  write.csv(resultsDataFrame_qval, here::here('results', 'LinearModels', 'Cytokine_Metabolites_BHqval.csv'))
+```
+
+## Unadjusted heatmap: select features (q < 0.05 and r2 > 0.2)
+```{r}
+# select only features with q-value < 0.05
+selectedMSFeatures <- apply(resultsDataFrame_qval, 1, function(x) {any(as.numeric(x[2:length(x)]) < 0.05)})
+selectedCytokines <- apply(resultsDataFrame_qval, 2, function(x) {any(as.numeric(x[2:length(x)]) < 0.05)})
+selectedCytokines[1]  <- TRUE
+
+plotQvalFrame <- matrix(as.numeric(resultsDataFrame_qval[, 2:ncol(resultsDataFrame_qval)]), nrow=nrow(resultsDataFrame_qval))
+
+plotR2Frame <- resultsDataFrame_r2[selectedMSFeatures, selectedCytokines]
+plotTstatFrame <- resultsDataFrame_tstats[selectedMSFeatures, selectedCytokines]
+plotQvalFrame <- plotQvalFrame[selectedMSFeatures, selectedCytokines[2:length(selectedCytokines)]]
+# select only features with R2 > 0.2 
+selectedMSFeatures <- apply(plotR2Frame, 1, function(x) {any(abs(as.numeric((x[2:length(x)]))) > 0.2)})
+selectedCytokines <- apply(plotR2Frame, 2, function(x) {any(abs(as.numeric((x[2:length(x)]))) > 0.2)})
+selectedCytokines[1]  <- TRUE
+
+plotR2Frame <- plotR2Frame[selectedMSFeatures,  selectedCytokines]
+plotTstatFrame <- plotTstatFrame[selectedMSFeatures, selectedCytokines]
+plotQvalFrame <- plotQvalFrame[selectedMSFeatures, selectedCytokines[2:length(selectedCytokines)]]
+
+heatmapData <- matrix(as.numeric(plotR2Frame[, 2:ncol(plotR2Frame)])*sign(as.numeric(plotTstatFrame[, 2:ncol(plotTstatFrame)])), nrow=nrow(plotR2Frame))
+colnames(heatmapData) <- colnames(plotTstatFrame)[2:ncol(plotTstatFrame)]
+```
+
+## Unadjusted heatmap: annotate metabolites (MetID, blood and LDOM/LDEPL signatures)
+```{r}
+# Apply the annotations from metabolite ID (10 ppm tolerance)
+metabolitesMz <- as.numeric(sapply(plotTstatFrame[, 'Metabolites'], FUN=function(x) {format(as.numeric(x), digits=4, nsmall=3)}))
+metabolitesAnnotated <- metabolitesMz
+
+metabolitesBlood <- rep(0, length(metabolitesMz))
+metabolitesLDom_Current <- rep(0, length(metabolitesMz))
+
+bloodSignature <- multipleRegression_Metabolite_BloodSwab[multipleRegression_Metabolite_BloodSwab$`BH q-value` < 0.05, ]
+LDomSignature <- multipleRegression_Metabolite_LDom[multipleRegression_Metabolite_LDom$`BH q-value` < 0.05, ]
+
+for (metabolite in 1:nrow(metID)) {
+  matchMz <- which.min(abs(metabolitesMz - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPppm <- 1e6*(abs(metabolitesMz[matchMz] - as.numeric(metID[metabolite, 'Observed mass'])) / metabolitesMz[matchMz] )
+  if (errorPppm < 10) {
+    metabolitesAnnotated[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+
+for (metabolite in 1:nrow(bloodSignature)) {
+  matchMz <- which.min(abs(metabolitesMz - as.numeric(bloodSignature[metabolite, 'Metabolite'])))
+  errorPppm <- 1e6*(abs(metabolitesMz[matchMz] - as.numeric(bloodSignature[metabolite, 'Metabolite'])) /  as.numeric(bloodSignature[metabolite, 'Metabolite']))
+  if (errorPppm < 10) {
+    metabolitesBlood[matchMz] <- 1
+    }
+}
+
+for (metabolite in 1:nrow(LDomSignature)) {
+  matchMz <- which.min(abs(metabolitesMz - as.numeric(LDomSignature[metabolite, 'Metabolite'])))
+  errorPppm <- 1e6*(abs(metabolitesMz[matchMz] - as.numeric(LDomSignature[metabolite, 'Metabolite'])) /  as.numeric(LDomSignature[metabolite, 'Metabolite']))
+  if (errorPppm < 10) {
+    metabolitesLDom_Current[matchMz] <- 1
+    }
+  }
+
+
+rownames(heatmapData) <- metabolitesAnnotated
+```
+
+## Unadjusted heatmap
+```{r}
+maxCol <- max(abs(as.numeric(heatmapData)))
+breaks = seq(-maxCol, maxCol, length.out = 100)
+
+col_fun = colorRamp2(c(-maxCol, 0, maxCol), c("steelblue4", "white", "firebrick"))
+
+heatmapHeader <- rowAnnotation(`Blood`=metabolitesBlood,
+                               `LDom vs LDepl`=metabolitesLDom_Current,
+      col = list(`LDom vs LDepl`= c("1" = "forestgreen", "0" = "white"),
+             `Blood` = c("1" = "purple", "0" = "white")),
+      gp = gpar(col = "grey"))
+
+
+MetaboImmuneHeatmap <- Heatmap(heatmapData, col=col_fun, 
+                                heatmap_legend_param = list(title=expression("r-squared  x sign("~beta~ ")"),  
+        labels_gp = gpar(fontsize = 16),  
+        title_gp = gpar(fontsize = 18, fontface = "bold")),
+        row_names_gp = gpar(fontsize = 16),
+        column_names_gp = gpar(fontsize = 16),
+        rect_gp = gpar(col = "white", lwd = 1),  
+        show_column_dend = TRUE,  
+        show_row_dend = TRUE, 
+        row_names_side = "left", column_names_side = "top", 
+        left_annotation =  heatmapHeader, 
+        cell_fun = function(j, i, x, y, width, height, fill) {
+          gb = textGrob("*")
+	        gb_w = convertWidth(grobWidth(gb), "mm")
+	        gb_h = convertHeight(grobHeight(gb), "mm")
+          if (plotQvalFrame[i, j] < 0.05) {grid.text('*', x, y - 0.5*gb_h, gp = gpar(fontsize = 20)) }}, 
+        row_dend_side = 'right') 
+
+png(file=here::here('results', 'Figures', 'Metabolomics', 'Figure6.png'), width = 1400, height=1200)
+draw(MetaboImmuneHeatmap, padding = unit(c(5, 90, 10, 0), "mm"))
+dev.off()
+
+svg(file=here::here('results', 'Figures', 'Metabolomics', 'Figure6.svg'), width = 20, height=20)
+draw(MetaboImmuneHeatmap, padding = unit(c(5, 90, 10, 0), "mm"))
+dev.off()
+```
+
+# Figure 6: immune marker <-> metabolite models adjusted for presence of blood on swab
+Each model is log(cytokine + 1) ~ log(metabolite + 1) + presence of blood on swab.
+The heatmap colour is the partial r-squared of the metabolite term (variance in the immune marker explained by the
+metabolite after accounting for blood) multiplied by the sign of its coefficient; stars mark BH-FDR q < 0.05 for the
+metabolite term, with BH correction applied separately for each immune mediator.
+Features are selected on q < 0.05 in at least one immune marker, then partial r-squared > 0.2; the row annotations mark
+the blood and LDOM-vs-LDEPL signatures.
+```{r}
+lmModelsContinuous_bloodAdj <- function(dataSet, xIdx, yIdx) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  currXVar <- colnames(dataSet)[xIdx]
+  
+  fullModel    <- lm(log(get(currYVar) + 1) ~ log(get(currXVar) + 1) + `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude)
+  reducedModel <- lm(log(get(currYVar) + 1) ~ `Blood on swab (Y/N)`, data=dataSet, na.action=na.exclude)
+  
+  Modelsummary <- summary(fullModel)
+  # partial r-squared of the metabolite term: proportion of the residual variance (after blood) explained by the metabolite
+  partialR2 <- (deviance(reducedModel) - deviance(fullModel)) / deviance(reducedModel)
+  ModelResults <- c(Metabolites=currXVar, Cytokine=currYVar, `r2`=partialR2, `t-statistic` = Modelsummary$coefficients[2, 3], `p-value` = Modelsummary$coefficients[2, 4])
+  return(ModelResults)
+}
+
+resultsDataFrame_tstats_adj <- c()
+resultsDataFrame_r2_adj <- c()
+resultsDataFrame_pval_adj <- c()
+resultsDataFrame_qval_adj <- c()
+
+for (cytokineIdx in cytokineColumnIdx) {
+  
+    multipleRegression <- bplapply(msColumnIdx, FUN = lmModelsContinuous_bloodAdj, dataSet=ABPEP_Dataset, yIdx=cytokineIdx)
+    multipleRegression <- as.data.frame(do.call(rbind, multipleRegression))
+    multipleRegression$`BH q-value` <- p.adjust(as.numeric(multipleRegression$`p-value`), method='BH')
+
+    resultsDataFrame_tstats_adj <- cbind(resultsDataFrame_tstats_adj, multipleRegression$`t-statistic`)
+    resultsDataFrame_r2_adj <- cbind(resultsDataFrame_r2_adj, multipleRegression$`r2`)
+    resultsDataFrame_pval_adj <- cbind(resultsDataFrame_pval_adj, multipleRegression$`p-value`)
+    resultsDataFrame_qval_adj <- cbind(resultsDataFrame_qval_adj, multipleRegression$`BH q-value`)
+}
+colnames(resultsDataFrame_r2_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+colnames(resultsDataFrame_tstats_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+colnames(resultsDataFrame_pval_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+colnames(resultsDataFrame_qval_adj) <- colnames(ABPEP_Dataset)[cytokineColumnIdx]
+
+resultsDataFrame_r2_adj <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_r2_adj)
+resultsDataFrame_tstats_adj <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_tstats_adj)
+resultsDataFrame_pval_adj <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_pval_adj)
+resultsDataFrame_qval_adj <- cbind(Metabolites=colnames(ABPEP_Dataset)[msColumnIdx], resultsDataFrame_qval_adj)
+
+write.csv(resultsDataFrame_r2_adj, here::here('results', 'LinearModels', 'Cytokine_Metabolites_BloodAdjusted_r2.csv'))
+write.csv(resultsDataFrame_tstats_adj, here::here('results', 'LinearModels', 'Cytokine_Metabolites_BloodAdjusted_tstats.csv'))
+write.csv(resultsDataFrame_pval_adj, here::here('results', 'LinearModels', 'Cytokine_Metabolites_BloodAdjusted_pval.csv'))
+write.csv(resultsDataFrame_qval_adj, here::here('results', 'LinearModels', 'Cytokine_Metabolites_BloodAdjusted_BHqval.csv'))
+
+# Summary of how the adjustment changes the number of significant associations
+cat('Unadjusted: metabolite x immune-marker pairs with q < 0.05:', sum(as.numeric(resultsDataFrame_qval[, -1]) < 0.05), '\n')
+cat('Blood-adjusted: metabolite x immune-marker pairs with q < 0.05:', sum(as.numeric(resultsDataFrame_qval_adj[, -1]) < 0.05), '\n')
+```
+
+## Figure 6: select features (q < 0.05 and partial r2 > 0.2)
+```{r}
+selectedMSFeatures_adj <- apply(resultsDataFrame_qval_adj, 1, function(x) {any(as.numeric(x[2:length(x)]) < 0.05)})
+selectedCytokines_adj <- apply(resultsDataFrame_qval_adj, 2, function(x) {any(as.numeric(x[2:length(x)]) < 0.05)})
+selectedCytokines_adj[1]  <- TRUE
+
+plotQvalFrame_adj <- matrix(as.numeric(resultsDataFrame_qval_adj[, 2:ncol(resultsDataFrame_qval_adj)]), nrow=nrow(resultsDataFrame_qval_adj))
+
+plotR2Frame_adj <- resultsDataFrame_r2_adj[selectedMSFeatures_adj, selectedCytokines_adj, drop=FALSE]
+plotTstatFrame_adj <- resultsDataFrame_tstats_adj[selectedMSFeatures_adj, selectedCytokines_adj, drop=FALSE]
+plotQvalFrame_adj <- plotQvalFrame_adj[selectedMSFeatures_adj, selectedCytokines_adj[2:length(selectedCytokines_adj)], drop=FALSE]
+
+selectedMSFeatures_adj <- apply(plotR2Frame_adj, 1, function(x) {any(abs(as.numeric((x[2:length(x)]))) > 0.2)})
+selectedCytokines_adj <- apply(plotR2Frame_adj, 2, function(x) {any(abs(as.numeric((x[2:length(x)]))) > 0.2)})
+selectedCytokines_adj[1]  <- TRUE
+
+plotR2Frame_adj <- plotR2Frame_adj[selectedMSFeatures_adj,  selectedCytokines_adj, drop=FALSE]
+plotTstatFrame_adj <- plotTstatFrame_adj[selectedMSFeatures_adj, selectedCytokines_adj, drop=FALSE]
+plotQvalFrame_adj <- plotQvalFrame_adj[selectedMSFeatures_adj, selectedCytokines_adj[2:length(selectedCytokines_adj)], drop=FALSE]
+
+cat('Blood-adjusted heatmap:', nrow(plotR2Frame_adj), 'metabolite features x', ncol(plotR2Frame_adj) - 1, 'immune markers\n')
+
+heatmapData_adj <- matrix(as.numeric(plotR2Frame_adj[, 2:ncol(plotR2Frame_adj)])*sign(as.numeric(plotTstatFrame_adj[, 2:ncol(plotTstatFrame_adj)])), nrow=nrow(plotR2Frame_adj))
+colnames(heatmapData_adj) <- colnames(plotTstatFrame_adj)[2:ncol(plotTstatFrame_adj)]
+```
+
+## Figure 6: annotate metabolites (MetID, blood and LDOM/LDEPL signatures)
+```{r}
+metabolitesMz_adj <- as.numeric(sapply(plotTstatFrame_adj[, 'Metabolites'], FUN=function(x) {format(as.numeric(x), digits=4, nsmall=3)}))
+metabolitesAnnotated_adj <- metabolitesMz_adj
+metabolitesBlood_adj <- rep(0, length(metabolitesMz_adj))
+metabolitesLDom_adj <- rep(0, length(metabolitesMz_adj))
+
+for (metabolite in 1:nrow(metID)) {
+  matchMz <- which.min(abs(metabolitesMz_adj - as.numeric(metID[metabolite, 'Observed mass'])))
+  errorPppm <- 1e6*(abs(metabolitesMz_adj[matchMz] - as.numeric(metID[metabolite, 'Observed mass'])) / metabolitesMz_adj[matchMz] )
+  if (errorPppm < 10) {
+    metabolitesAnnotated_adj[matchMz] <-  as.character(metID[metabolite, 'Metabolite ID'])
+  }
+}
+for (metabolite in 1:nrow(bloodSignature)) {
+  matchMz <- which.min(abs(metabolitesMz_adj - as.numeric(bloodSignature[metabolite, 'Metabolite'])))
+  errorPppm <- 1e6*(abs(metabolitesMz_adj[matchMz] - as.numeric(bloodSignature[metabolite, 'Metabolite'])) /  as.numeric(bloodSignature[metabolite, 'Metabolite']))
+  if (errorPppm < 10) { metabolitesBlood_adj[matchMz] <- 1 }
+}
+for (metabolite in 1:nrow(LDomSignature)) {
+  matchMz <- which.min(abs(metabolitesMz_adj - as.numeric(LDomSignature[metabolite, 'Metabolite'])))
+  errorPppm <- 1e6*(abs(metabolitesMz_adj[matchMz] - as.numeric(LDomSignature[metabolite, 'Metabolite'])) /  as.numeric(LDomSignature[metabolite, 'Metabolite']))
+  if (errorPppm < 10) { metabolitesLDom_adj[matchMz] <- 1 }
+}
+rownames(heatmapData_adj) <- metabolitesAnnotated_adj
+```
+
+## Figure 6 heatmap
+```{r}
+maxCol_adj <- max(abs(as.numeric(heatmapData_adj)))
+col_fun_adj = colorRamp2(c(-maxCol_adj, 0, maxCol_adj), c("steelblue4", "white", "firebrick"))
+
+heatmapHeader_adj <- rowAnnotation(`Blood`=metabolitesBlood_adj,
+                                   `LDom vs LDepl`=metabolitesLDom_adj,
+      col = list(`LDom vs LDepl`= c("1" = "forestgreen", "0" = "white"),
+                 `Blood` = c("1" = "purple", "0" = "white")),
+      gp = gpar(col = "grey"))
+
+MetaboImmuneHeatmap_adj <- Heatmap(heatmapData_adj, col=col_fun_adj, 
+                                heatmap_legend_param = list(title=expression("partial r-squared  x sign("~beta~ ")"),  
+        labels_gp = gpar(fontsize = 16),  
+        title_gp = gpar(fontsize = 18, fontface = "bold")),
+        row_names_gp = gpar(fontsize = 16),
+        column_names_gp = gpar(fontsize = 16),
+        rect_gp = gpar(col = "white", lwd = 1),  
+        show_column_dend = TRUE,  
+        show_row_dend = TRUE, 
+        row_names_side = "left", column_names_side = "top", 
+        left_annotation =  heatmapHeader_adj, 
+        cell_fun = function(j, i, x, y, width, height, fill) {
+          gb = textGrob("*")
+	        gb_w = convertWidth(grobWidth(gb), "mm")
+	        gb_h = convertHeight(grobHeight(gb), "mm")
+          if (plotQvalFrame_adj[i, j] < 0.05) {grid.text('*', x, y - 0.5*gb_h, gp = gpar(fontsize = 20)) }}, 
+        row_dend_side = 'right') 
+
+png(file=here::here('results', 'Figures', 'Manuscript', 'Figure_6_ImmuneMetaboliteHeatmap_BloodAdjusted.png'), width = 1400, height=1200)
+draw(MetaboImmuneHeatmap_adj, padding = unit(c(5, 90, 10, 0), "mm"))
+dev.off()
+
+svg(file=here::here('results', 'Figures', 'Manuscript', 'Figure_6_ImmuneMetaboliteHeatmap_BloodAdjusted.svg'), width = 20, height=20)
+draw(MetaboImmuneHeatmap_adj, padding = unit(c(5, 90, 10, 0), "mm"))
+dev.off()
+```
+
+# Sensitivity analysis: metabolite models adjusted for presence of blood on swab
+Repeats the metabolite ~ LDOM/LDEPL (Figure 5A) and metabolite ~ outcome models with presence of blood on swab as a
+covariate: log(metabolite + 1) ~ group + blood. The estimate and p-value are for the group term (BH-FDR across features),
+reported next to the unadjusted values. Quoted in the Results.
+```{r}
+lmModels_groupBloodAdj <- function(dataSet, yIdx, groupVar) {
+  
+  currYVar <- colnames(dataSet)[yIdx]
+  
+  unadjustedModel <- lm(as.formula(paste0('log(`', currYVar, '` + 1) ~ ', groupVar)), data=dataSet, na.action=na.exclude)
+  adjustedModel   <- lm(as.formula(paste0('log(`', currYVar, '` + 1) ~ ', groupVar, ' + `Blood on swab (Y/N)`')), data=dataSet, na.action=na.exclude)
+  
+  unadjustedCoefs <- coefficients(summary(unadjustedModel))
+  adjustedCoefs <- coefficients(summary(adjustedModel))
+  return(c(Metabolite=currYVar, Estimate=unadjustedCoefs[2, 1], `p-value`=unadjustedCoefs[2, 4],
+           `Estimate (adjusted)`=adjustedCoefs[2, 1], `p-value (adjusted)`=adjustedCoefs[2, 4]))
+}
+
+summariseBloodAdj <- function(resultsFrame, label) {
+  resultsFrame[, -1] <- apply(resultsFrame[, -1], 2, as.numeric)
+  resultsFrame$`BH q-value` <- p.adjust(resultsFrame$`p-value`, method='BH')
+  resultsFrame$`BH q-value (adjusted)` <- p.adjust(resultsFrame$`p-value (adjusted)`, method='BH')
+  significant <- resultsFrame$`BH q-value` < 0.05
+  cat(label, '| q < 0.05 unadjusted:', sum(significant), '| adjusted for blood on swab:', sum(resultsFrame$`BH q-value (adjusted)` < 0.05),
+      '| retained:', sum(significant & resultsFrame$`BH q-value (adjusted)` < 0.05), '\n')
+  if (any(significant)) {
+    cat('  among unadjusted hits: same sign', sum(sign(resultsFrame$Estimate[significant]) == sign(resultsFrame$`Estimate (adjusted)`[significant])), 'of', sum(significant),
+        '| median |estimate| ratio (adjusted/unadjusted):', round(median(abs(resultsFrame$`Estimate (adjusted)`[significant] / resultsFrame$Estimate[significant])), 2), '\n')
+  }
+  resultsFrame
+}
+
+metabolites_LDom_BloodAdj <- as.data.frame(do.call(rbind, bplapply(metaboliteColumnIdx, FUN = lmModels_groupBloodAdj, dataSet=ABPEP_Dataset, groupVar='LDominant_CST')))
+metabolites_LDom_BloodAdj <- summariseBloodAdj(metabolites_LDom_BloodAdj, 'Metabolites ~ LDOM vs LDEPL')
+write.csv(metabolites_LDom_BloodAdj, here::here('results', 'MultipleRegression_Metabolites_LDominant_AdjustedForBloodSwab.csv'))
+
+metabolites_Outcome_BloodAdj <- as.data.frame(do.call(rbind, bplapply(metaboliteColumnIdx, FUN = lmModels_groupBloodAdj, dataSet=ABPEP_Dataset, groupVar='OutcomeViablevsNonViable')))
+metabolites_Outcome_BloodAdj <- summariseBloodAdj(metabolites_Outcome_BloodAdj, 'Metabolites ~ outcome')
+write.csv(metabolites_Outcome_BloodAdj, here::here('results', 'LinearModels', 'MultipleRegression_MetaboliteOutcome_AdjustedForBloodSwab.csv'))
+```
