@@ -1,7 +1,7 @@
 # abpep-desi-pul
 
 Analysis code for *Multi-omic analysis of vaginal bacteria:host immune and metabolic interactions in adverse
-early pregnancy outcomes* (Bobdiwala, Pruski, Correia et al., mBio).
+early pregnancy outcomes* (Bobdiwala, Pruski, Correia et al.).
 
 Vaginal swabs from 91 women with a pregnancy of unknown location (PUL) were profiled by 16S rRNA gene
 metataxonomics, Luminex immune assays and direct-on-swab DESI-MS metabolomics. The R notebooks in `code/`
